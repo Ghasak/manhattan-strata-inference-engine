@@ -2,9 +2,9 @@
 <title>Speed of this fork vs the previous engine: decode and prompt read at three prompt sizes</title>
 <defs><marker id="arr" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0,0 L10,5 L0,10 z" fill="#9c9c9c"/></marker></defs>
 <rect width="940" height="380" rx="10" fill="#191919"/>
-<text x="20" y="26" font-size="13" font-weight="600" fill="#9c9c9c" text-anchor="start">Figure 4 — v0.0.1 vs the rig's previous engine (HTTP front end, temp 1.0, 256 tokens out)</text>
+<text x="20" y="26" font-size="13" font-weight="600" fill="#9c9c9c" text-anchor="start">Figure 4 — v0.1.0 vs the rig's previous engine (HTTP front end, temp 1.0, 256 tokens out)</text>
 <rect x="20" y="44" width="14" height="14" rx="3" fill="#338ced"/>
-<text x="42" y="56" font-size="13" font-weight="400" fill="#efefef" text-anchor="start">This fork v0.0.1 — Mistral 5 Nano (NemoChonk-95B-A7B)</text>
+<text x="42" y="56" font-size="13" font-weight="400" fill="#efefef" text-anchor="start">This fork v0.1.0 — Mistral 5 Nano (NemoChonk-95B-A7B)</text>
 <rect x="460" y="44" width="14" height="14" rx="3" fill="#e76624"/>
 <text x="482" y="56" font-size="13" font-weight="400" fill="#efefef" text-anchor="start">Previous engine — Strata v0.2.23, Qwen3.8-Flash-Next</text>
 <text x="50" y="86" font-size="13" font-weight="600" fill="#efefef" text-anchor="start">Decode speed (tokens/s, higher is better)</text>
@@ -18,18 +18,18 @@
 <text x="42" y="156.5" font-size="12" font-weight="400" fill="#9c9c9c" text-anchor="end">90</text>
 <line x1="50" y1="100.0" x2="450" y2="100.0" stroke="#33373b" stroke-width="1"/>
 <text x="42" y="104.0" font-size="12" font-weight="400" fill="#9c9c9c" text-anchor="end">120</text>
-<rect x="76.7" y="135.9" width="38" height="174.1" rx="2" fill="#338ced"/>
-<text x="95.66666666666667" y="129.875" font-size="12" font-weight="600" fill="#efefef" text-anchor="middle">99.5</text>
+<rect x="76.7" y="132.6" width="38" height="177.4" rx="2" fill="#338ced"/>
+<text x="95.66666666666667" y="126.55000000000001" font-size="12" font-weight="600" fill="#efefef" text-anchor="middle">101.4</text>
 <rect x="118.7" y="183.0" width="38" height="127.0" rx="2" fill="#e76624"/>
 <text x="137.66666666666669" y="176.95000000000002" font-size="12" font-weight="600" fill="#efefef" text-anchor="middle">72.6</text>
 <text x="116.66666666666667" y="330" font-size="12" font-weight="400" fill="#9c9c9c" text-anchor="middle">703 tokens</text>
-<rect x="210.0" y="197.3" width="38" height="112.7" rx="2" fill="#338ced"/>
-<text x="229.0" y="191.29999999999998" font-size="12" font-weight="600" fill="#efefef" text-anchor="middle">64.4</text>
+<rect x="210.0" y="188.7" width="38" height="121.3" rx="2" fill="#338ced"/>
+<text x="229.0" y="182.725" font-size="12" font-weight="600" fill="#efefef" text-anchor="middle">69.3</text>
 <rect x="252.0" y="205.9" width="38" height="104.1" rx="2" fill="#e76624"/>
 <text x="271.0" y="199.875" font-size="12" font-weight="600" fill="#efefef" text-anchor="middle">59.5</text>
 <text x="250.0" y="330" font-size="12" font-weight="400" fill="#9c9c9c" text-anchor="middle">28,302 tokens</text>
-<rect x="343.3" y="216.4" width="38" height="93.6" rx="2" fill="#338ced"/>
-<text x="362.33333333333337" y="210.375" font-size="12" font-weight="600" fill="#efefef" text-anchor="middle">53.5</text>
+<rect x="343.3" y="188.5" width="38" height="121.5" rx="2" fill="#338ced"/>
+<text x="362.33333333333337" y="182.54999999999998" font-size="12" font-weight="600" fill="#efefef" text-anchor="middle">69.4</text>
 <rect x="385.3" y="196.6" width="38" height="113.4" rx="2" fill="#e76624"/>
 <text x="404.33333333333337" y="190.6" font-size="12" font-weight="600" fill="#efefef" text-anchor="middle">64.8</text>
 <text x="383.33333333333337" y="330" font-size="12" font-weight="400" fill="#9c9c9c" text-anchor="middle">113,112 tokens</text>
@@ -38,28 +38,28 @@
 <line x1="510" y1="310.0" x2="910" y2="310.0" stroke="#33373b" stroke-width="1"/>
 <text x="502" y="314.0" font-size="12" font-weight="400" fill="#9c9c9c" text-anchor="end">0</text>
 <line x1="510" y1="257.5" x2="910" y2="257.5" stroke="#33373b" stroke-width="1"/>
-<text x="502" y="261.5" font-size="12" font-weight="400" fill="#9c9c9c" text-anchor="end">450</text>
+<text x="502" y="261.5" font-size="12" font-weight="400" fill="#9c9c9c" text-anchor="end">500</text>
 <line x1="510" y1="205.0" x2="910" y2="205.0" stroke="#33373b" stroke-width="1"/>
-<text x="502" y="209.0" font-size="12" font-weight="400" fill="#9c9c9c" text-anchor="end">900</text>
+<text x="502" y="209.0" font-size="12" font-weight="400" fill="#9c9c9c" text-anchor="end">1,000</text>
 <line x1="510" y1="152.5" x2="910" y2="152.5" stroke="#33373b" stroke-width="1"/>
-<text x="502" y="156.5" font-size="12" font-weight="400" fill="#9c9c9c" text-anchor="end">1,350</text>
+<text x="502" y="156.5" font-size="12" font-weight="400" fill="#9c9c9c" text-anchor="end">1,500</text>
 <line x1="510" y1="100.0" x2="910" y2="100.0" stroke="#33373b" stroke-width="1"/>
-<text x="502" y="104.0" font-size="12" font-weight="400" fill="#9c9c9c" text-anchor="end">1,800</text>
-<rect x="536.7" y="260.4" width="38" height="49.6" rx="2" fill="#338ced"/>
-<text x="555.6666666666666" y="254.41666666666669" font-size="12" font-weight="600" fill="#efefef" text-anchor="middle">425</text>
-<rect x="578.7" y="267.4" width="38" height="42.6" rx="2" fill="#e76624"/>
-<text x="597.6666666666666" y="261.4166666666667" font-size="12" font-weight="600" fill="#efefef" text-anchor="middle">365</text>
+<text x="502" y="104.0" font-size="12" font-weight="400" fill="#9c9c9c" text-anchor="end">2,000</text>
+<rect x="536.7" y="263.6" width="38" height="46.4" rx="2" fill="#338ced"/>
+<text x="555.6666666666666" y="257.59000000000003" font-size="12" font-weight="600" fill="#efefef" text-anchor="middle">442</text>
+<rect x="578.7" y="271.7" width="38" height="38.3" rx="2" fill="#e76624"/>
+<text x="597.6666666666666" y="265.675" font-size="12" font-weight="600" fill="#efefef" text-anchor="middle">365</text>
 <text x="576.6666666666666" y="330" font-size="12" font-weight="400" fill="#9c9c9c" text-anchor="middle">703 tokens</text>
-<rect x="670.0" y="165.2" width="38" height="144.8" rx="2" fill="#338ced"/>
-<text x="689.0" y="159.21666666666667" font-size="12" font-weight="600" fill="#efefef" text-anchor="middle">1,241</text>
-<rect x="712.0" y="164.8" width="38" height="145.2" rx="2" fill="#e76624"/>
-<text x="731.0" y="158.75" font-size="12" font-weight="600" fill="#efefef" text-anchor="middle">1,245</text>
+<rect x="670.0" y="159.8" width="38" height="150.2" rx="2" fill="#338ced"/>
+<text x="689.0" y="153.85" font-size="12" font-weight="600" fill="#efefef" text-anchor="middle">1,430</text>
+<rect x="712.0" y="179.3" width="38" height="130.7" rx="2" fill="#e76624"/>
+<text x="731.0" y="173.275" font-size="12" font-weight="600" fill="#efefef" text-anchor="middle">1,245</text>
 <text x="710.0" y="330" font-size="12" font-weight="400" fill="#9c9c9c" text-anchor="middle">28,302 tokens</text>
-<rect x="803.3" y="194.7" width="38" height="115.3" rx="2" fill="#338ced"/>
-<text x="822.3333333333334" y="188.73333333333335" font-size="12" font-weight="600" fill="#efefef" text-anchor="middle">988</text>
-<rect x="845.3" y="122.8" width="38" height="187.2" rx="2" fill="#e76624"/>
-<text x="864.3333333333334" y="116.75" font-size="12" font-weight="600" fill="#efefef" text-anchor="middle">1,605</text>
+<rect x="803.3" y="103.0" width="38" height="207.0" rx="2" fill="#338ced"/>
+<text x="822.3333333333334" y="97.04499999999999" font-size="12" font-weight="600" fill="#efefef" text-anchor="middle">1,971</text>
+<rect x="845.3" y="141.5" width="38" height="168.5" rx="2" fill="#e76624"/>
+<text x="864.3333333333334" y="135.475" font-size="12" font-weight="600" fill="#efefef" text-anchor="middle">1,605</text>
 <text x="843.3333333333334" y="330" font-size="12" font-weight="400" fill="#9c9c9c" text-anchor="middle">113,112 tokens</text>
 <line x1="510" y1="310" x2="910" y2="310" stroke="#9c9c9c" stroke-width="1.2"/>
-<text x="470" y="362" font-size="13" font-weight="400" fill="#9c9c9c" text-anchor="middle">Faster for short and medium prompts; slower above ~64k tokens (idea I-001 in docs/manhattan/IDEAS.md).</text>
+<text x="470" y="362" font-size="13" font-weight="400" fill="#9c9c9c" text-anchor="middle">Faster than the previous engine at all three sizes; the 113,112-token row is one run (docs/manhattan/RELEASES.md).</text>
 </svg>
