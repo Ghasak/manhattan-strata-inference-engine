@@ -825,7 +825,7 @@ int main(int argc, char** argv) {
         }
         else if (a == "--prefill-pipe") opts.prefill_pipe = (std::atoi(nx().c_str()) != 0) ? 1 : 0;
         else if (a == "--ctx") opts.max_ctx = std::atoi(nx().c_str());
-        else if (a == "--chunk") opts.max_chunk = std::max(0, std::atoi(nx().c_str()));
+        else if (a == "--chunk") { opts.max_chunk = std::max(0, std::atoi(nx().c_str())); opts.chunk_explicit = true; }
         else if (a == "--vram-experts-gb") opts.vram_experts_cap_gib = std::atof(nx().c_str());
         else if (a == "--vram-reserve-gb") opts.vram_reserve_gib = std::atof(nx().c_str());
         else if (a == "--elastic") {

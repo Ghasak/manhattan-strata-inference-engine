@@ -3304,6 +3304,42 @@ struct NcEngine::Impl {
     }
 };
 
+// --prefill-pipe chunk plan, ported from the main engine's Prefill::pipeline_chunk (v0.2.23 prefill.cpp:3598-3677):
+// a stage-chunk costs b + a*C, so k chunks of C tokens over S stages take about (k + S - 1)(b + a*C) = a * [k*r + n +
+// (S - 1)(r + C)] with r = b/a. Tries every chunk count from the fewest the buffers allow, each chunk on the 256-token
+// grid and at least 512, and keeps the cheapest chunk only when it beats the buffers' chunk by 3%. r was fitted on the
+// 6-card rig (chunk A/B of the pipelined prefill at 7,210 / 28,302 tokens): b ~ 41 ms per stage-chunk, a ~ 0.67
+// ms/token -> r ~ 62 tokens. STRATA_PF_PIPE_R overrides r (0: no plan, the buffers' chunk).
+static int64_t nc_pipe_ratio() {
+    static const int64_t r = [] {
+        const char* e = std::getenv("STRATA_PF_PIPE_R");
+        if (e != nullptr && e[0] != '\0') return (int64_t)std::atoll(e);
+        return (int64_t)62;
+    }();
+    return r;
+}
+static int nc_pipe_chunk(int64_t n, int cap, int stages) {
+    if (stages < 2 || n <= 0 || cap <= 0) return cap;
+    const int64_t r = nc_pipe_ratio(), S1 = stages - 1;
+    if (r <= 0) return cap;
+    auto cost = [&](int64_t c) {
+        const int64_t k = (n + c - 1) / c;
+        return k * r + n + S1 * (r + std::min<int64_t>(c, n));
+    };
+    const int64_t today = std::min<int64_t>(n, cap);
+    const int64_t today_cost = cost(today);
+    const int64_t k_min = (n + cap - 1) / cap;
+    const int64_t lo = 512;   // the main engine's STRATA_PREFILL_PIPE_FLOOR default
+    const int64_t k_max = std::max<int64_t>(k_min, std::min<int64_t>(64, (n + lo - 1) / lo));
+    int64_t best = today, best_cost = today_cost;
+    for (int64_t k = k_min; k <= k_max; ++k) {
+        const int64_t c = std::min<int64_t>(cap, std::max<int64_t>(lo, (((n + k - 1) / k + 255) / 256) * 256));
+        const int64_t v = cost(c);
+        if (v < best_cost) { best_cost = v; best = c; }
+    }
+    return (best < today && 100 * best_cost < 97 * today_cost) ? (int)best : cap;
+}
+
 NcEngine::NcEngine() : impl_(std::make_unique<Impl>()) {}
 NcEngine::~NcEngine() { unload(); }
 
@@ -4942,15 +4978,21 @@ bool NcEngine::forward_input_impl(const int* token_ids, const uint16_t* emb_bf16
     const bool do_dump = !opts_.dump_taps_dir.empty() && !impl_->taps_dumped;
     {
         const int n_gpus_all = (int)impl_->gpus.size();
-        const int mc = std::max(1, opts_.max_chunk);
+        const int mc_auto = std::max(1, opts_.max_chunk);
+        // --prefill-pipe: without an explicit --chunk the buffer chunk is planned for the pipeline (nc_pipe_chunk).
+        const int mc = (opts_.prefill_pipe > 0 && !opts_.chunk_explicit && n_gpus_all > 1)
+                     ? nc_pipe_chunk(T, mc_auto, n_gpus_all) : mc_auto;
         const int tail_chunk = T % mc;
         // Pipelined path needs whole chunks above the decode/graph threshold; anything else keeps the serial path.
         const bool pipe_ok = opts_.prefill_pipe > 0 && n_gpus_all > 1 && T > 6 && mc > 6 &&
                              (tail_chunk == 0 || tail_chunk > 6) && !impl_->peer.active() &&
                              (int)impl_->pipe_b.size() == n_gpus_all - 1;
         if (pipe_ok) {
+            if (mc != mc_auto && !opts_.quiet)
+                std::fprintf(stderr, "[nc] --prefill-pipe: %d tokens in %d-token chunks over %d stages (r=%lld)\n",
+                             T, mc, n_gpus_all, (long long)nc_pipe_ratio());
             return forward_input_pipelined(token_ids, emb_bf16, T, need_full_logits,
-                                           out_last_logits, out_greedy_id, err);
+                                           out_last_logits, out_greedy_id, err, mc);
         }
     }
     int done = 0;
@@ -5192,11 +5234,10 @@ bool NcEngine::forward_input_pipelined(const int* token_ids, const uint16_t* emb
                                        bool need_full_logits,
                                        std::vector<float>* out_last_logits,
                                        int* out_greedy_id,
-                                       std::string& err) {
+                                       std::string& err, int max_chunk) {
     const int H = cfg_.dim;
     const int R = cfg_.num_residuals;
     const int n_gpus = (int)impl_->gpus.size();
-    const int max_chunk = opts_.max_chunk;
     const int n_chunks = (T + max_chunk - 1) / max_chunk;
     const int base_pos = cur_pos_;
     const bool had_prev = (base_pos > 0);

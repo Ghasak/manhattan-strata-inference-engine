@@ -32,6 +32,7 @@ struct NcEngineOpts {
     int prefill_pipe = -1;              // --prefill-pipe 0|1: pipelined N-GPU prefill (chunk k+1 on stage i-1 overlaps chunk k on stage i); -1 = auto (1 when >1 GPU, no peer/elastic)
     int max_ctx = 8192;                 // max KV context length
     int max_chunk = 0;                  // max prefill chunk size (0 = auto: 256..4096 based on VRAM headroom)
+    bool chunk_explicit = false;        // --chunk given: the pipelined prefill keeps it instead of planning its own chunk
     double vram_reserve_gib = 0.375;    // safety VRAM headroom per GPU (384 MiB)
     double vram_experts_cap_gib = -1.0; // <0 = use all remaining VRAM after dense+KV+scratch
     int cpu_threads = 0;                // 0 = auto
@@ -363,7 +364,7 @@ private:
                                  bool need_full_logits,
                                  std::vector<float>* out_last_logits,
                                  int* out_greedy_id,
-                                 std::string& err);
+                                 std::string& err, int max_chunk);
 
     struct Impl;
     std::unique_ptr<Impl> impl_;
