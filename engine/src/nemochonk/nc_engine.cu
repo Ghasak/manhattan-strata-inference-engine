@@ -3347,11 +3347,19 @@ void NcEngine::unload() {
     }
     if (impl_->peer.active()) impl_->peer.free_all(impl_->gpus.empty() ? 0 : impl_->gpus[0].dev_id);
     for (auto& g : impl_->gpus) g.free_all();
-    for (auto& bd : impl_->pipe_b) {
+    for (size_t i = 0; i < impl_->pipe_b.size(); ++i) {
+        auto& bd = impl_->pipe_b[i];
         if (!bd) continue;
         if (bd->bridge) cudaFreeHost(bd->bridge);
-        if (bd->ev_d2h) cudaEventDestroy(bd->ev_d2h);
-        if (bd->ev_h2d) cudaEventDestroy(bd->ev_h2d);
+        // Each event is created on the device of the stage whose stream records it (ev_d2h: producer i, ev_h2d: consumer i+1).
+        if (bd->ev_d2h) {
+            if ((int)i < (int)impl_->gpus.size()) cudaSetDevice(impl_->gpus[i].dev_id);
+            cudaEventDestroy(bd->ev_d2h);
+        }
+        if (bd->ev_h2d) {
+            if ((int)(i + 1) < (int)impl_->gpus.size()) cudaSetDevice(impl_->gpus[i + 1].dev_id);
+            cudaEventDestroy(bd->ev_h2d);
+        }
     }
     impl_->pipe_b.clear();
     impl_->gpus.clear();
@@ -3803,12 +3811,17 @@ bool NcEngine::load(const NcEngineOpts& opts, std::string& err) {
         for (int i = 0; i < nb; ++i) {
             auto bd = std::make_unique<Impl::PipeBoundary>();
             NC_CUDA_CHECK(cudaMallocHost(&bd->bridge, (size_t)Tmax * R * H * sizeof(float)));
+            // A CUDA event belongs to the device of the stream that records it: ev_d2h is recorded on the producer stage i,
+            // ev_h2d on the consumer stage i+1 (the two streams live on different GPUs).
+            NC_CUDA_CHECK(cudaSetDevice(impl_->gpus[(size_t)i].dev_id));
             NC_CUDA_CHECK(cudaEventCreateWithFlags(&bd->ev_d2h, cudaEventDisableTiming));
+            NC_CUDA_CHECK(cudaSetDevice(impl_->gpus[(size_t)(i + 1)].dev_id));
             NC_CUDA_CHECK(cudaEventCreateWithFlags(&bd->ev_h2d, cudaEventDisableTiming));
             impl_->pipe_b.push_back(std::move(bd));
         }
         for (int gi : {0, n_gpus - 1}) {
             auto& g = impl_->gpus[(size_t)gi];
+            NC_CUDA_CHECK(cudaSetDevice(g.dev_id));
             for (int s = 0; s < 2; ++s) {
                 NC_CUDA_CHECK(cudaMallocHost(&g.h_emb_pipe[s], (size_t)Tmax * H * sizeof(uint16_t)));
                 NC_CUDA_CHECK(cudaEventCreateWithFlags(&g.ev_emb_pipe[s], cudaEventDisableTiming));
@@ -5189,6 +5202,16 @@ bool NcEngine::forward_input_pipelined(const int* token_ids, const uint16_t* emb
     const bool had_prev = (base_pos > 0);
     const bool do_dump = !opts_.dump_taps_dir.empty() && !impl_->taps_dumped;
 
+    // The boundary state (produced / consumed / closed / has_h2d) persists on Impl::pipe_b across calls. Reset it for
+    // every call: a stale closed from the previous call makes this call's consumers break before their producer has
+    // reached the chunk (deadlock). Every stream is idle here — the previous call ended with the last stage's final
+    // sync (all stages' waits chain on ev_d2h) or the caller's reset_state() — so has_h2d = false is safe for chunk 0.
+    for (auto& bd : impl_->pipe_b) {
+        bd->produced = -1;
+        bd->consumed = -1;
+        bd->closed = false;
+        bd->has_h2d = false;
+    }
     std::atomic<bool> failed{false};
     std::atomic<bool> stop_produce{false};
     std::atomic<bool> stop_requested{false};
