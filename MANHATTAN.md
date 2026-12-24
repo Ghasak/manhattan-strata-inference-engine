@@ -20,7 +20,7 @@ fork. The changes added in this fork are:
 
 ## What is different from upstream
 
-Branch **`manhattan`** (the default branch) = upstream tag **`v0.2.41`** (`b931c306`) + one commit per patch:
+Release **`v0.0.1`** on branch **`master`** (the default branch) = upstream tag **`v0.2.41`** (`b931c306`) + one commit per change:
 
 | Commit subject | Area |
 |---|---|
@@ -35,10 +35,12 @@ Branch **`manhattan`** (the default branch) = upstream tag **`v0.2.41`** (`b931c
 | nc: MTP speculative sampling builds min_p candidates on the GPU | decode speed at temperature > 0 |
 | serve: restore a remembered thinking only into its own conversation | correctness (a cross-chat mix-up) |
 
-`git log v0.2.41..manhattan` lists them with full descriptions. Upstream `main` is kept as `main` in this fork.
+`git log v0.2.41..v0.0.1` lists them with full descriptions. Upstream `main` is mirrored as `upstream-main` in this fork.
 
-Tested releases (each one built and gated on the rig): **`manhattan-v0.2.41-r1`** — Strata v0.2.41 + 12 patch commits
-(11 nc engine, 1 serve front end); live on the rig since 2026-12-24.
+Releases (each one built and gated on the rig) are tracked in [`docs/manhattan/RELEASES.md`](docs/manhattan/RELEASES.md):
+**`v0.0.1`** — Strata v0.2.41 + 12 change commits (11 nc engine, 1 serve front end); live on the rig since 2026-12-24
+(the same code was first tagged `manhattan-v0.2.41-r1`). Branching follows git-flow:
+[`docs/manhattan/BRANCHING.md`](docs/manhattan/BRANCHING.md).
 
 Details, flags, the build recipe, measured numbers and how to take in new upstream releases:
-**[`docs/manhattan/README.md`](docs/manhattan/README.md)** and **[`docs/manhattan/MAINTAINING.md`](docs/manhattan/MAINTAINING.md)**.
+**[`docs/manhattan/README.md`](docs/manhattan/README.md)**, **[`docs/manhattan/MAINTAINING.md`](docs/manhattan/MAINTAINING.md)** and the ideas tracker **[`docs/manhattan/IDEAS.md`](docs/manhattan/IDEAS.md)**.
