@@ -3549,8 +3549,40 @@ bool NcEngine::load(const NcEngineOpts& opts, std::string& err) {
             cudaError_t e1 = cudaDeviceEnablePeerAccess(impl_->gpus[(size_t)(i - 1)].dev_id, 0);
             if ((e0 == cudaSuccess || e0 == cudaErrorPeerAccessAlreadyEnabled) &&
                 (e1 == cudaSuccess || e1 == cudaErrorPeerAccessAlreadyEnabled)) {
-                impl_->p2p_pair[(size_t)i] = true;
-                p2p_links++;
+                // Some hosts (virtualized / no real P2P) advertise peer access and report success for
+                // cudaMemcpyPeerAsync while the copy silently delivers zeros. Prove the link with a canary.
+                const int dev_a = impl_->gpus[(size_t)(i - 1)].dev_id;
+                const int dev_b = impl_->gpus[(size_t)i].dev_id;
+                const int probe_n = 1024;
+                std::vector<float> probe_in((size_t)probe_n), probe_out((size_t)probe_n, 0.0f);
+                for (int k = 0; k < probe_n; ++k) probe_in[(size_t)k] = 1.0f + 0.5f * (float)k;
+                const size_t probe_bytes = (size_t)probe_n * sizeof(float);
+                float* pa = nullptr;
+                float* pb = nullptr;
+                bool ok = false;
+                cudaSetDevice(dev_a);
+                ok = cudaMalloc(&pa, probe_bytes) == cudaSuccess &&
+                     cudaMemcpy(pa, probe_in.data(), probe_bytes, cudaMemcpyHostToDevice) == cudaSuccess;
+                cudaSetDevice(dev_b);
+                ok = ok && cudaMalloc(&pb, probe_bytes) == cudaSuccess &&
+                     cudaMemcpy(pb, probe_out.data(), probe_bytes, cudaMemcpyHostToDevice) == cudaSuccess;
+                if (ok) {
+                    cudaSetDevice(dev_a);
+                    ok = cudaStreamSynchronize(impl_->gpus[(size_t)(i - 1)].stream) == cudaSuccess;
+                    cudaSetDevice(dev_b);
+                    ok = ok && cudaMemcpyPeerAsync(pb, dev_b, pa, dev_a, probe_bytes,
+                                                   impl_->gpus[(size_t)i].stream) == cudaSuccess &&
+                         cudaStreamSynchronize(impl_->gpus[(size_t)i].stream) == cudaSuccess &&
+                         cudaMemcpy(probe_out.data(), pb, probe_bytes, cudaMemcpyDeviceToHost) == cudaSuccess &&
+                         probe_out == probe_in;
+                }
+                if (pa) { cudaSetDevice(dev_a); cudaFree(pa); }
+                if (pb) { cudaSetDevice(dev_b); cudaFree(pb); }
+                cudaGetLastError();
+                if (ok) {
+                    impl_->p2p_pair[(size_t)i] = true;
+                    p2p_links++;
+                }
             }
             cudaGetLastError();
         }
