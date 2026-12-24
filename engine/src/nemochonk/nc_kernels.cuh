@@ -274,6 +274,17 @@ void nc_moe_router_topk(const float* router_logits, const float* router_biases,
                         int T, int E, int K, float routed_scale,
                         bool bias_in_score_space, cudaStream_t stream);
 
+// --decode-fast: build the decode / verify (T <= 6) MoE task pointer lists on the device from the router's top-k ids
+// (every expert VRAM-resident, fixed expert -> slot map) instead of reading the router output back to the host.
+// One task per (token, top-k slot), task index = t * K + k; weights are read as-is from `d_weights` (d_topk_wts).
+void nc_moe_build_tasks_dev(const int32_t* d_expert_ids, const int32_t* d_expert_to_slot,
+                            const uint8_t* d_expert_pool, int n_experts,
+                            size_t eb_total, size_t w1_packed, size_t w1_scale, size_t w2_packed,
+                            int n_tasks, int K,
+                            const uint8_t** d_w1_ptrs, const uint8_t** d_s1_ptrs,
+                            const uint8_t** d_w2_ptrs, const uint8_t** d_s2_ptrs,
+                            int32_t* d_tok_idx, cudaStream_t stream);
+
 void nc_mxfp4_experts_gpu_batched(
     const __nv_bfloat16* latent_in,
     const uint8_t* const* d_w1_ptrs,
@@ -295,6 +306,16 @@ struct GpuExpertGroup {
     int32_t tok_offset;
     int32_t count;        // 1..8 tokens in this group
 };
+
+// --decode-fast verify (T = 2..6): build the grouped expert packet on the device the way the host grouping does (per
+// expert: its tasks in task order, chunks of 8; group slot = the index of the chunk's first task). Unused slots carry
+// count = 0 with slot 0's pointers (the grouped kernels decode weights before checking count). One block of 64 threads.
+void nc_moe_build_groups_dev(const int32_t* d_expert_ids, const float* d_router_wts,
+                             const int32_t* d_expert_to_slot, const uint8_t* d_expert_pool, int n_experts,
+                             size_t eb_total, size_t w1_packed, size_t w1_scale, size_t w2_packed,
+                             int n_tasks, int K,
+                             GpuExpertGroup* d_groups, int32_t* d_tok_idx, float* d_group_wts,
+                             cudaStream_t stream);
 
 void nc_mxfp4_w1_act_grouped(
     const __nv_bfloat16* latent_in,

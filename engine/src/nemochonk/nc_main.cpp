@@ -120,6 +120,8 @@ void print_usage() {
         "  --split B              Block split index for 2-GPU pipeline (default: auto=21)\n"
         "  --split-blocks CSV     Block cut points for N GPUs: N-1 increasing block indices, e.g. 5,12,19,26,33 (default: auto by free VRAM)\n"
         "  --prefill-pipe 0|1     Pipelined N-GPU prefill: stage i-1 runs chunk k+1 while stage i runs chunk k (default: auto)\n"
+        "  --decode-fast 0|1      Decode / verify (T <= 6): device-built MoE task pointers when every expert is VRAM-resident\n"
+        "                         (no per-layer router readback / host wait) and async GPU boundary hand-off (default: auto)\n"
         "  --ctx N                Max KV context length (default: 8192)\n"
         "  --chunk N              Prefill chunk size (default: 0 = auto 256..4096)\n"
         "  --vram-experts-gb F    Cap VRAM expert cache per GPU in GiB (-1 = auto fill)\n"
@@ -824,6 +826,7 @@ int main(int argc, char** argv) {
             }
         }
         else if (a == "--prefill-pipe") opts.prefill_pipe = (std::atoi(nx().c_str()) != 0) ? 1 : 0;
+        else if (a == "--decode-fast") opts.decode_fast = (std::atoi(nx().c_str()) != 0) ? 1 : 0;
         else if (a == "--ctx") opts.max_ctx = std::atoi(nx().c_str());
         else if (a == "--chunk") { opts.max_chunk = std::max(0, std::atoi(nx().c_str())); opts.chunk_explicit = true; }
         else if (a == "--vram-experts-gb") opts.vram_experts_cap_gib = std::atof(nx().c_str());

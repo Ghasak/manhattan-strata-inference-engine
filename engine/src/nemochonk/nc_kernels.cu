@@ -3800,6 +3800,41 @@ void nc_moe_router_topk(const float* router_logits, const float* router_biases,
         E, K, routed_scale, bias_in_score_space);
 }
 
+// --decode-fast: one task per (token, top-k slot); the expert slot comes from the device copy of expert_to_slot.
+__global__ void __launch_bounds__(64) k_moe_build_tasks_dev(
+    const int32_t* __restrict__ expert_ids, const int32_t* __restrict__ slot_map,
+    const uint8_t* __restrict__ pool, int n_experts,
+    size_t eb_total, size_t w1_packed, size_t w1_scale, size_t w2_packed,
+    int n_tasks, int K,
+    const uint8_t** __restrict__ w1, const uint8_t** __restrict__ s1,
+    const uint8_t** __restrict__ w2, const uint8_t** __restrict__ s2,
+    int32_t* __restrict__ tok_idx) {
+    const int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= n_tasks) return;
+    int e = expert_ids[i];
+    if (e < 0 || e >= n_experts) e = 0;
+    const int slot = slot_map[e];
+    const uint8_t* base = pool + (size_t) (slot < 0 ? 0 : slot) * eb_total;
+    w1[i] = base;
+    s1[i] = base + w1_packed;
+    w2[i] = base + w1_packed + w1_scale;
+    s2[i] = base + w1_packed + w1_scale + w2_packed;
+    tok_idx[i] = i / K;
+}
+
+void nc_moe_build_tasks_dev(const int32_t* expert_ids, const int32_t* slot_map,
+                            const uint8_t* pool, int n_experts,
+                            size_t eb_total, size_t w1_packed, size_t w1_scale, size_t w2_packed,
+                            int n_tasks, int K,
+                            const uint8_t** w1, const uint8_t** s1,
+                            const uint8_t** w2, const uint8_t** s2,
+                            int32_t* tok_idx, cudaStream_t stream) {
+    if (n_tasks <= 0) return;
+    const int grid = (n_tasks + 63) / 64;
+    k_moe_build_tasks_dev<<<grid, 64, 0, stream>>>(expert_ids, slot_map, pool, n_experts, eb_total, w1_packed,
+                                                  w1_scale, w2_packed, n_tasks, K, w1, s1, w2, s2, tok_idx);
+}
+
 // ============================================================================
 // 6b. Roofline 0B-SMEM, 128-bit uint4, Register-Only E2M1 Native CUDA MXFP4 Experts
 //     - Zero constant-memory serialization (3-instruction 0xC8643210u ALU decode)
@@ -3928,6 +3963,71 @@ __global__ void __launch_bounds__(128, 4) k_mxfp4_w2_accum_batched(
         int tok = tok_idx[task_i];
         atomicAdd(&latent_accum[(int64_t)tok * latent_dim + row], acc * weights[task_i]);
     }
+}
+
+// --decode-fast verify (T = 2..6): the host grouping of sync_and_dispatch_moe, built on the device instead.
+__global__ void __launch_bounds__(64) k_moe_build_groups_dev(
+    const int32_t* __restrict__ expert_ids, const float* __restrict__ router_wts,
+    const int32_t* __restrict__ slot_map, const uint8_t* __restrict__ pool, int n_experts,
+    size_t eb_total, size_t w1_packed, size_t w1_scale, size_t w2_packed,
+    int n_tasks, int K,
+    GpuExpertGroup* __restrict__ groups, int32_t* __restrict__ tok_idx, float* __restrict__ gwt) {
+    const int i = threadIdx.x;
+    __shared__ int32_t s_e[64];
+    if (i < n_tasks) {
+        int e = expert_ids[i];
+        if (e < 0 || e >= n_experts) e = 0;
+        s_e[i] = e;
+    }
+    __syncthreads();
+    if (i >= n_tasks) return;
+    const int e = s_e[i];
+    const int slot0 = slot_map[s_e[0]];
+    const uint8_t* base0 = pool + (size_t) (slot0 < 0 ? 0 : slot0) * eb_total;
+    int rank = 0, total = 0;
+    for (int j = 0; j < n_tasks; ++j) {
+        if (s_e[j] != e) continue;
+        if (j < i) ++rank;
+        ++total;
+    }
+    const int lead_rank = rank & ~7;
+    int leader = i, seen = 0;
+    for (int j = 0; j < n_tasks; ++j) {
+        if (s_e[j] != e) continue;
+        if (seen == lead_rank) { leader = j; break; }
+        ++seen;
+    }
+    GpuExpertGroup g;
+    if (rank == lead_rank) {
+        const int slot = slot_map[e];
+        const uint8_t* base = pool + (size_t) (slot < 0 ? 0 : slot) * eb_total;
+        g.w1_packed = base;
+        g.w1_scale  = base + w1_packed;
+        g.w2_packed = base + w1_packed + w1_scale;
+        g.w2_scale  = base + w1_packed + w1_scale + w2_packed;
+        g.tok_offset = leader * 8;   // 8 token slots per group slot: no overlap with another group's tokens
+        g.count = (total - lead_rank < 8) ? (total - lead_rank) : 8;
+    } else {
+        g.w1_packed = base0;
+        g.w1_scale  = base0 + w1_packed;
+        g.w2_packed = base0 + w1_packed + w1_scale;
+        g.w2_scale  = base0 + w1_packed + w1_scale + w2_packed;
+        g.tok_offset = i * 8;
+        g.count = 0;
+    }
+    groups[i] = g;
+    tok_idx[leader * 8 + (rank - lead_rank)] = i / K;
+    gwt[leader * 8 + (rank - lead_rank)] = router_wts[i];
+}
+
+void nc_moe_build_groups_dev(const int32_t* expert_ids, const float* router_wts,
+                             const int32_t* slot_map, const uint8_t* pool, int n_experts,
+                             size_t eb_total, size_t w1_packed, size_t w1_scale, size_t w2_packed,
+                             int n_tasks, int K,
+                             GpuExpertGroup* groups, int32_t* tok_idx, float* gwt, cudaStream_t stream) {
+    if (n_tasks <= 0) return;
+    k_moe_build_groups_dev<<<1, 64, 0, stream>>>(expert_ids, router_wts, slot_map, pool, n_experts, eb_total,
+                                                 w1_packed, w1_scale, w2_packed, n_tasks, K, groups, tok_idx, gwt);
 }
 
 void nc_mxfp4_experts_gpu_batched(

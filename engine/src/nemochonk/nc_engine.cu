@@ -174,6 +174,7 @@ struct MoeLayerWeights {
     std::vector<int> expert_to_slot;
     std::vector<int> slot_to_expert;
     std::vector<uint64_t> slot_last_use;
+    int32_t* d_expert_to_slot = nullptr;   // --decode-fast: device copy of expert_to_slot (fixed when every expert is pinned)
     std::vector<uint32_t> expert_hits;
     std::vector<uint64_t> profile_hits;
     uint64_t lru_clock = 0;
@@ -407,6 +408,17 @@ struct GpuCtx {
     GpuGroupPacket* h_group_pkt = nullptr;
     int             group_pkt_cur = 0;
     cudaEvent_t     ev_router = nullptr;
+
+    // --decode-fast: device-built MoE task pointer lists for decode / verify (T <= 6, one task per token x top-k slot)
+    static constexpr int FAST_TASKS_MAX = 64;
+    const uint8_t** d_fast_w1 = nullptr;
+    const uint8_t** d_fast_s1 = nullptr;
+    const uint8_t** d_fast_w2 = nullptr;
+    const uint8_t** d_fast_s2 = nullptr;
+    int32_t*        d_fast_tok = nullptr;
+    GpuExpertGroup* d_fast_groups = nullptr;   // verify (T > 1): device-built grouped packet (FAST_TASKS_MAX slots)
+    int32_t*        d_fast_gtok = nullptr;     // FAST_TASKS_MAX * 8 entries (group slot i owns tok slots i*8 .. i*8+7)
+    float*          d_fast_gwt = nullptr;
 
     // --cuda-graph: one executable graph per (block, T, GDP-history, q8) decode / verify segment; keys whose capture
     // failed run eagerly from then on.
@@ -689,6 +701,16 @@ struct NcEngine::Impl {
         cudaEvent_t ev_h2d = nullptr;
     };
     std::vector<std::unique_ptr<PipeBoundary>> pipe_b;
+    // --decode-fast: asynchronous decode boundary hand-off (pinned bridge + an event pair per GPU boundary, no host wait).
+    // ev_d2h is recorded on the producer stage's stream (device gpus[i]); ev_h2d on the consumer's (device gpus[i+1]).
+    struct DecBoundary {
+        float* bridge = nullptr;       // pinned SINGLE_D2H_MAX_T * R * H floats
+        cudaEvent_t ev_d2h = nullptr;
+        cudaEvent_t ev_h2d = nullptr;
+        bool has_h2d = false;
+    };
+    std::vector<std::unique_ptr<DecBoundary>> dec_b;
+    bool decode_fast = false;   // resolved in load()
     std::mutex prefix_kv_mu;   // guards prefix_kv/checkpoints between stage 0 (trunk) and the last stage (MTP)
     std::mutex cpu_pool_mu;    // guards cpu_pool->run_groups() across pipelined stages
 
@@ -2494,6 +2516,7 @@ struct NcEngine::Impl {
         std::vector<std::pair<int, std::vector<std::pair<int32_t, float>>>> cold_pcie;
         std::vector<int> promote_candidates;
         uint64_t pre_chunk_lru = 0;
+        bool fast_dev = false;   // --decode-fast: task pointers were built on the device (no host plan)
     };
 
     static size_t single_d2h_ids_bytes(int T, int K) {
@@ -2518,10 +2541,11 @@ struct NcEngine::Impl {
         }
     }
 
-    // Phase 1 (100% async, ZERO host sync!): queue router + latent down_proj + D2H copies + ev_router
+    // Phase 1 (100% async, ZERO host sync!): queue router + latent down_proj + D2H copies + ev_router.
+    // fast_dev (--decode-fast): no D2H copy and no ev_router event; a device kernel builds the task pointers instead.
     void queue_moe_router(GpuCtx& g, MoeLayerWeights& m, const NcConfig& cfg,
                           const __nv_bfloat16* shortcut_in, int T,
-                          const uint8_t* shortcut_q8 = nullptr) {
+                          const uint8_t* shortcut_q8 = nullptr, bool fast_dev = false) {
         const int L = cfg.expert_latent_dim;
         const int E = cfg.num_experts;
         const int K = cfg.num_experts_per_tok;
@@ -2529,7 +2553,7 @@ struct NcEngine::Impl {
         // Host-side; inside a --cuda-graph capture the caller commits before the graph launch (a capture may not query events).
         if (!capturing) commit_moe_promotions(m);
 
-        const bool single_d2h = (T <= GpuCtx::SINGLE_D2H_MAX_T && K <= GpuTaskPacket::MAX_K && g.d_router_d2h != nullptr);
+        const bool single_d2h = (!fast_dev && T <= GpuCtx::SINGLE_D2H_MAX_T && K <= GpuTaskPacket::MAX_K && g.d_router_d2h != nullptr);
         const size_t ids_b = single_d2h ? single_d2h_ids_bytes(T, K) : 0u;
         const size_t wts_b = single_d2h ? single_d2h_wts_bytes(T, K) : 0u;
         int32_t* d_tids = single_d2h ? reinterpret_cast<int32_t*>(g.d_router_d2h) : g.d_topk_ids;
@@ -2543,21 +2567,37 @@ struct NcEngine::Impl {
         uint8_t* lat_q8_out = (T <= 6 && m.is_kquant) ? g.d_moe_lat_q8 : nullptr;
         nc_bf16_to_f32(g.d_latent_in, d_latf, (int64_t)T * L, g.stream, lat_q8_out, L);
 
-        if (single_d2h) {
-            cudaMemcpyAsync(g.h_router_d2h, g.d_router_d2h, ids_b + wts_b + (size_t)T * (size_t)L * sizeof(float),
-                            cudaMemcpyDeviceToHost, g.stream);
-        } else {
-            cudaMemcpyAsync(g.h_topk_ids, g.d_topk_ids, (size_t)T * K * sizeof(int32_t), cudaMemcpyDeviceToHost, g.stream);
-            cudaMemcpyAsync(g.h_topk_wts, g.d_topk_wts, (size_t)T * K * sizeof(float), cudaMemcpyDeviceToHost, g.stream);
-            cudaMemcpyAsync(g.h_latent_in, g.d_latent_in_f32, (size_t)T * L * sizeof(float), cudaMemcpyDeviceToHost, g.stream);
-        }
-        // Inside a --cuda-graph capture the event must be an external node, or the host wait below would not see it.
+        if (!fast_dev) {
+            if (single_d2h) {
+                cudaMemcpyAsync(g.h_router_d2h, g.d_router_d2h, ids_b + wts_b + (size_t)T * (size_t)L * sizeof(float),
+                                cudaMemcpyDeviceToHost, g.stream);
+            } else {
+                cudaMemcpyAsync(g.h_topk_ids, g.d_topk_ids, (size_t)T * K * sizeof(int32_t), cudaMemcpyDeviceToHost, g.stream);
+                cudaMemcpyAsync(g.h_topk_wts, g.d_topk_wts, (size_t)T * K * sizeof(float), cudaMemcpyDeviceToHost, g.stream);
+                cudaMemcpyAsync(g.h_latent_in, g.d_latent_in_f32, (size_t)T * L * sizeof(float), cudaMemcpyDeviceToHost, g.stream);
+            }
+            // Inside a --cuda-graph capture the event must be an external node, or the host wait below would not see it.
 #if defined(STRATA_USE_HIP) && !defined(cudaEventRecordExternal)
-        cudaEventRecord(g.ev_router, g.stream);
+            cudaEventRecord(g.ev_router, g.stream);
 #else
-        cudaEventRecordWithFlags(g.ev_router, g.stream, capturing ? cudaEventRecordExternal : cudaEventRecordDefault);
+            cudaEventRecordWithFlags(g.ev_router, g.stream, capturing ? cudaEventRecordExternal : cudaEventRecordDefault);
 #endif
+        }
         cudaMemsetAsync(g.d_latent_accum, 0, (size_t)T * L * sizeof(float), g.stream);
+        if (fast_dev) {
+            if (T == 1 || m.is_kquant) {
+                // one task per (token, top-k slot); the expert slot comes from the device slot map.
+                nc_moe_build_tasks_dev(d_tids, m.d_expert_to_slot, m.d_expert_pool, E,
+                                       m.eb.total(), m.eb.w1_packed, m.eb.w1_scale, m.eb.w2_packed,
+                                       T * K, K, g.d_fast_w1, g.d_fast_s1, g.d_fast_w2, g.d_fast_s2,
+                                       g.d_fast_tok, g.stream);
+            } else {
+                // verify (MXFP4): the grouped packet, built on the device (same groups as the host grouping).
+                nc_moe_build_groups_dev(d_tids, d_twts, m.d_expert_to_slot, m.d_expert_pool, E,
+                                        m.eb.total(), m.eb.w1_packed, m.eb.w1_scale, m.eb.w2_packed,
+                                        T * K, K, g.d_fast_groups, g.d_fast_gtok, g.d_fast_gwt, g.stream);
+            }
+        }
     }
 
     // Queue shared FFN (independent of router output; runs on GPU while CPU syncs ev_router!)
@@ -2571,14 +2611,20 @@ struct NcEngine::Impl {
         nc_linear(g.cublas, g.d_shared_inter, m.shared_w2, shared_out, T, g.d_fp8_deq, g.stream, sh_q8, g.d_act_q8, g.fp8_deq_elems);
     }
 
-    // Phase 2: sync ONLY ev_router (GPU is busy with mixer + shared FFN!), build plan, kick off CPU pool + single H2D packet
+    // Phase 2: sync ONLY ev_router (GPU is busy with mixer + shared FFN!), build plan, kick off CPU pool + single H2D packet.
+    // fast_dev (--decode-fast): nothing to wait for or plan here — queue_moe_router already built the device task list.
     void sync_and_dispatch_moe(GpuCtx& g, MoeLayerWeights& m, const NcConfig& cfg,
                                int T, bool overlap_cpu, int promote_thresh, NcStats& stats,
-                               MoeDispatchPlan& plan) {
+                               MoeDispatchPlan& plan, bool fast_dev = false) {
         const int L = cfg.expert_latent_dim;
         const int E = cfg.num_experts;
         const int K = cfg.num_experts_per_tok;
 
+        if (fast_dev) {
+            plan.fast_dev = true;
+            plan.n_gpu_tasks = T * K;
+            return;
+        }
         cudaEventSynchronize(g.ev_router);
 
         plan.cpu_groups.clear();
@@ -3043,6 +3089,30 @@ struct NcEngine::Impl {
         const int L = cfg.expert_latent_dim;
         const int I = cfg.expert_hidden_dim;
 
+        if (plan.fast_dev) {
+            // --decode-fast: device-built dispatch (g.d_fast_*): T = 1 one batched launch over K tasks; verify (T > 1,
+            // MXFP4) the grouped packet built on the device — the same groups and kernels as the host-grouped path.
+            if (m.is_kquant) {
+                nc_kquant_experts_gpu_batched(m.w1_qtype, m.w2_qtype, g.d_latent_in, T,
+                    g.d_fast_w1, g.d_fast_w2, g.d_fast_tok, g.d_topk_wts,
+                    g.d_moe_inter, g.d_moe_lat_q8, g.d_moe_inter_q8, g.d_latent_accum,
+                    T * cfg.num_experts_per_tok, L, I, cfg.clamp_scale, g.stream,
+                    (T <= 6) ? g.d_moe_lat_q8 : nullptr);
+            } else if (T == 1) {
+                nc_mxfp4_experts_gpu_batched(g.d_latent_in, g.d_fast_w1, g.d_fast_s1, g.d_fast_w2, g.d_fast_s2,
+                    g.d_fast_tok, g.d_topk_wts, g.d_moe_inter, g.d_latent_accum,
+                    T * cfg.num_experts_per_tok, L, I, cfg.clamp_scale, g.stream);
+            } else {
+                nc_mxfp4_experts_gpu_grouped(g.d_latent_in, g.d_fast_groups, T * cfg.num_experts_per_tok,
+                    g.d_fast_gtok, g.d_fast_gwt, g.d_moe_inter, g.d_latent_accum,
+                    L, I, cfg.clamp_scale, g.stream, false);
+            }
+            uint8_t* lat_q8 = (T <= 6 && nc_qtype_is_kquant(m.up_proj.qtype)) ? g.d_act_q8 : nullptr;
+            nc_rmsnorm_f32_to_bf16(g.d_latent_accum, m.latent_norm, g.d_latent_normed, T, L, cfg.norm_eps, g.stream, lat_q8);
+            nc_linear(g.cublas, g.d_latent_normed, m.up_proj, routed_out, T, g.d_fp8_deq, g.stream, lat_q8, g.d_act_q8, g.fp8_deq_elems);
+            return;
+        }
+
         if (plan.n_gpu_tasks > 0) {
             const uint8_t* const* dp_w1 = plan.use_task_pkt ? g.d_task_pkt[plan.pkt_slot].w1_ptrs : g.d_w1_ptrs;
             const uint8_t* const* dp_s1 = plan.use_task_pkt ? g.d_task_pkt[plan.pkt_slot].s1_ptrs : g.d_s1_ptrs;
@@ -3268,10 +3338,12 @@ struct NcEngine::Impl {
         nc_rmsnorm_bf16(gl.d_mtp_x, m.attn_norm, gl.d_normed, T, H, cfg.norm_eps, gl.stream);
 
         MoeDispatchPlan plan;
+        const bool fast_dev = decode_fast && T <= GpuCtx::SINGLE_D2H_MAX_T &&
+                              T * cfg.num_experts_per_tok <= GpuCtx::FAST_TASKS_MAX && !peer.active();
         const bool has_sc = (m.moe.shortcut_pre_norm != nullptr) && cfg.mtp_shortcut_moe;
         if (has_sc) {
             nc_rmsnorm_bf16(gl.d_mtp_res, m.moe.shortcut_pre_norm, gl.d_shortcut, T, H, cfg.norm_eps, gl.stream);
-            queue_moe_router(gl, m.moe, cfg, gl.d_shortcut, T);
+            queue_moe_router(gl, m.moe, cfg, gl.d_shortcut, T, nullptr, fast_dev);
         }
 
         {
@@ -3284,10 +3356,15 @@ struct NcEngine::Impl {
         nc_add_bf16(gl.d_mtp_res, gl.d_mixer_out, gl.d_mtp_res, (int64_t)T * H, gl.stream);
         nc_rmsnorm_bf16(gl.d_mtp_res, m.ffn_norm, gl.d_ffn_in, T, H, cfg.norm_eps, gl.stream);
         if (!has_sc) {
-            queue_moe_router(gl, m.moe, cfg, gl.d_ffn_in, T);
+            queue_moe_router(gl, m.moe, cfg, gl.d_ffn_in, T, nullptr, fast_dev);
         }
         queue_moe_shared(gl, m.moe, cfg, gl.d_ffn_in, gl.d_shared_out, T);
-        sync_and_dispatch_moe(gl, m.moe, cfg, T, has_sc && overlap_cpu, promote_thresh, stats, plan);
+        sync_and_dispatch_moe(gl, m.moe, cfg, T, has_sc && overlap_cpu, promote_thresh, stats, plan, fast_dev);
+        if (fast_dev) {   // fast path builds no host plan: count the T*K lookups here (all VRAM hits)
+            const uint64_t lookups = (uint64_t)T * (uint64_t)cfg.num_experts_per_tok;
+            stats.total_expert_lookups += lookups;
+            stats.vram_expert_hits += lookups;
+        }
         finish_moe_routed(gl, m.moe, cfg, gl.d_routed_out, T, stats, plan);
 
         nc_add_bf16(gl.d_routed_out, gl.d_shared_out, gl.d_ffn_out, (int64_t)T * H, gl.stream);
@@ -3398,6 +3475,21 @@ void NcEngine::unload() {
         }
     }
     impl_->pipe_b.clear();
+    for (size_t i = 0; i < impl_->dec_b.size(); ++i) {
+        auto& bd = impl_->dec_b[i];
+        if (!bd) continue;
+        if (bd->bridge) cudaFreeHost(bd->bridge);
+        if (bd->ev_d2h) {
+            if ((int)i < (int)impl_->gpus.size()) cudaSetDevice(impl_->gpus[i].dev_id);
+            cudaEventDestroy(bd->ev_d2h);
+        }
+        if (bd->ev_h2d) {
+            if ((int)(i + 1) < (int)impl_->gpus.size()) cudaSetDevice(impl_->gpus[i + 1].dev_id);
+            cudaEventDestroy(bd->ev_h2d);
+        }
+    }
+    impl_->dec_b.clear();
+    impl_->decode_fast = false;
     impl_->gpus.clear();
     impl_->blocks.clear();
     impl_->gdp_states.clear();
@@ -4496,6 +4588,79 @@ bool NcEngine::load(const NcEngineOpts& opts, std::string& err) {
     placement_.total_moe_experts = total_moe_exp;
     placement_.expert_ram_gib = (double)total_ram_bytes / (1024.0 * 1024.0 * 1024.0);
 
+    // --decode-fast (default auto): device-built MoE task pointers + async GPU boundary hand-off for decode / verify
+    // (T <= 6). Needs every MoE layer (trunk + MTP) fully VRAM-resident with a fixed slot map, no peer GPU and no
+    // elastic KV. --decode-fast 0 disables; 1 requires it and prints why if it stays off.
+    {
+        bool df = opts.decode_fast != 0;
+        const char* why = nullptr;
+        if (!df) why = "--decode-fast 0";
+        else if (impl_->peer.active()) why = "not used with --peer-device";
+        else if (opts.elastic) why = "not used with --elastic";
+        else if (cfg_.num_experts_per_tok > GpuTaskPacket::MAX_K ||
+                 GpuCtx::SINGLE_D2H_MAX_T * cfg_.num_experts_per_tok > GpuCtx::FAST_TASKS_MAX)
+            why = "too many experts per token for the device task list";
+        else {
+            for (auto& bw : impl_->blocks) {
+                if (bw.spec.ffn != FfnKind::MOE) continue;
+                const MoeLayerWeights& mp = bw.moe;
+                if (!mp.pinned_mxfp4_no_host || mp.vram_slots < cfg_.num_experts || mp.d_expert_pool == nullptr ||
+                    mp.peer_vram_slots > 0) { why = "not every expert is VRAM-resident"; break; }
+            }
+            if (!why && impl_->mtp.loaded) {
+                const MoeLayerWeights& mp = impl_->mtp.moe;
+                if (!mp.pinned_mxfp4_no_host || mp.vram_slots < cfg_.num_experts || mp.d_expert_pool == nullptr ||
+                    mp.peer_vram_slots > 0) why = "MTP experts not all VRAM-resident";
+            }
+        }
+        if (df && !why) {
+            for (auto& g : impl_->gpus) {
+                NC_CUDA_CHECK(cudaSetDevice(g.dev_id));
+                if (!(g.d_fast_w1  = g.dev_alloc<const uint8_t*>((size_t)GpuCtx::FAST_TASKS_MAX, err))) return false;
+                if (!(g.d_fast_s1  = g.dev_alloc<const uint8_t*>((size_t)GpuCtx::FAST_TASKS_MAX, err))) return false;
+                if (!(g.d_fast_w2  = g.dev_alloc<const uint8_t*>((size_t)GpuCtx::FAST_TASKS_MAX, err))) return false;
+                if (!(g.d_fast_s2  = g.dev_alloc<const uint8_t*>((size_t)GpuCtx::FAST_TASKS_MAX, err))) return false;
+                if (!(g.d_fast_tok = g.dev_alloc<int32_t>((size_t)GpuCtx::FAST_TASKS_MAX, err))) return false;
+                if (!(g.d_fast_groups = g.dev_alloc<GpuExpertGroup>((size_t)GpuCtx::FAST_TASKS_MAX, err))) return false;
+                if (!(g.d_fast_gtok = g.dev_alloc<int32_t>((size_t)GpuCtx::FAST_TASKS_MAX * 8, err))) return false;
+                if (!(g.d_fast_gwt = g.dev_alloc<float>((size_t)GpuCtx::FAST_TASKS_MAX * 8, err))) return false;
+            }
+            for (auto& bw : impl_->blocks) {
+                if (bw.spec.ffn != FfnKind::MOE) continue;
+                auto& g = impl_->gpus[(size_t)bw.gpu_slot];
+                NC_CUDA_CHECK(cudaSetDevice(g.dev_id));
+                MoeLayerWeights& mp = bw.moe;
+                if (!(mp.d_expert_to_slot = g.dev_alloc<int32_t>((size_t)cfg_.num_experts, err))) return false;
+                NC_CUDA_CHECK(cudaMemcpy(mp.d_expert_to_slot, mp.expert_to_slot.data(),
+                                         (size_t)cfg_.num_experts * sizeof(int32_t), cudaMemcpyHostToDevice));
+            }
+            if (impl_->mtp.loaded) {
+                auto& g = impl_->gpus[(size_t)impl_->mtp.gpu_slot];
+                NC_CUDA_CHECK(cudaSetDevice(g.dev_id));
+                MoeLayerWeights& mp = impl_->mtp.moe;
+                if (!(mp.d_expert_to_slot = g.dev_alloc<int32_t>((size_t)cfg_.num_experts, err))) return false;
+                NC_CUDA_CHECK(cudaMemcpy(mp.d_expert_to_slot, mp.expert_to_slot.data(),
+                                         (size_t)cfg_.num_experts * sizeof(int32_t), cudaMemcpyHostToDevice));
+            }
+            // Async decode boundary hand-off: pinned bridge + one event pair per GPU boundary; each event is created
+            // on the device of the stream that records it (ev_d2h: producer i, ev_h2d: consumer i+1).
+            const int nb = std::max(0, n_gpus - 1);
+            impl_->dec_b.reserve((size_t)nb);
+            for (int i = 0; i < nb; ++i) {
+                auto bd = std::make_unique<Impl::DecBoundary>();
+                NC_CUDA_CHECK(cudaMallocHost(&bd->bridge, (size_t)GpuCtx::SINGLE_D2H_MAX_T * R * H * sizeof(float)));
+                NC_CUDA_CHECK(cudaSetDevice(impl_->gpus[(size_t)i].dev_id));
+                NC_CUDA_CHECK(cudaEventCreateWithFlags(&bd->ev_d2h, cudaEventDisableTiming));
+                NC_CUDA_CHECK(cudaSetDevice(impl_->gpus[(size_t)(i + 1)].dev_id));
+                NC_CUDA_CHECK(cudaEventCreateWithFlags(&bd->ev_h2d, cudaEventDisableTiming));
+                impl_->dec_b.push_back(std::move(bd));
+            }
+            impl_->decode_fast = true;
+        } else if (opts.decode_fast > 0 && why) {
+            std::fprintf(stderr, "[nc] --decode-fast off: %s\n", why);
+        }
+    }
+
     // Opportunistic BF16 dense prefill cache in leftover VRAM (never steals expert/KV headroom).
     // Eliminates repeated per-chunk dequantization of quantized dense weights during long prefill.
     for (int gi = 0; gi < n_gpus; ++gi) {
@@ -4571,11 +4736,12 @@ bool NcEngine::load(const NcEngineOpts& opts, std::string& err) {
 
     double load_s = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
     if (!opts.quiet) {
-        std::fprintf(stderr, "[nc] Loaded in %.2fs | CPU=%d thr (mxfp4=%s, sk=%s) | FP8=%d KQ_lin=%d KQ_exp=%d SK=%d | P2P=%d | overlap=%d | promote=%d | MTP=%d | eprof=%d | kv=%s | chunk=%d | pipe=%d\n",
+        std::fprintf(stderr, "[nc] Loaded in %.2fs | CPU=%d thr (mxfp4=%s, sk=%s) | FP8=%d KQ_lin=%d KQ_exp=%d SK=%d | P2P=%d | overlap=%d | promote=%d | MTP=%d | eprof=%d | kv=%s | chunk=%d | pipe=%d | fastdec=%d\n",
                      load_s, impl_->cpu_pool->num_threads(), active_mxfp4_cpu_isa(), strata::quant::sk::active_sk_isa(),
                      impl_->fp8_linear_count, impl_->kquant_linear_count, impl_->kquant_expert_count, impl_->sk_expert_count,
                      (int)impl_->p2p_ok, (int)opts.shortcut_overlap, opts.promote_thresh, (int)impl_->mtp.loaded,
-                     (int)placement_.eprof_loaded, nc_kv_type_name(opts.kv_type), opts_.max_chunk, opts_.prefill_pipe);
+                     (int)placement_.eprof_loaded, nc_kv_type_name(opts.kv_type), opts_.max_chunk, opts_.prefill_pipe,
+                     (int)impl_->decode_fast);
         for (int gi = 0; gi < n_gpus; ++gi) {
             const auto& g = impl_->gpus[(size_t)gi];
             const char* pf_tag = nc_use_fp32_prefill(g.dev_id) ? "FP32-SIMT"
@@ -5003,6 +5169,9 @@ bool NcEngine::forward_input_impl(const int* token_ids, const uint16_t* emb_bf16
         const int H = cfg_.dim;
         const int R = cfg_.num_residuals;
         const int n_gpus = (int)impl_->gpus.size();
+        // --decode-fast: decode / verify chunk (T <= 6) with device MoE dispatch and async boundary hand-off.
+        const bool dfast = impl_->decode_fast && chunk <= GpuCtx::SINGLE_D2H_MAX_T &&
+                           chunk * cfg_.num_experts_per_tok <= GpuCtx::FAST_TASKS_MAX && !impl_->peer.active();
 
         // Update physical DSA KV token map and invalidate any prefix checkpoints whose KV range is overwritten
         impl_->prefix_kv.on_trunk_write(cur_pos_, token_ids ? (token_ids + done) : nullptr,
@@ -5055,6 +5224,19 @@ bool NcEngine::forward_input_impl(const int* token_ids, const uint16_t* emb_bf16
                     cudaStreamSynchronize(gprev.stream);
                     cudaSetDevice(g.dev_id);
                     NC_CUDA_CHECK(cudaMemcpyPeerAsync(g.d_streams, g.dev_id, gprev.d_streams, gprev.dev_id, sbytes, g.stream));
+                } else if (dfast) {
+                    // --decode-fast: asynchronous hand-off through the pinned bridge (no host wait). The bridge is
+                    // refilled only once the consumer's previous H2D finished reading it (device-side event wait).
+                    auto& bd = *impl_->dec_b[(size_t)(gi - 1)];
+                    cudaSetDevice(gprev.dev_id);
+                    if (bd.has_h2d) NC_CUDA_CHECK(cudaStreamWaitEvent(gprev.stream, bd.ev_h2d, 0));
+                    NC_CUDA_CHECK(cudaMemcpyAsync(bd.bridge, gprev.d_streams, sbytes, cudaMemcpyDeviceToHost, gprev.stream));
+                    NC_CUDA_CHECK(cudaEventRecord(bd.ev_d2h, gprev.stream));
+                    cudaSetDevice(g.dev_id);
+                    NC_CUDA_CHECK(cudaStreamWaitEvent(g.stream, bd.ev_d2h, 0));
+                    NC_CUDA_CHECK(cudaMemcpyAsync(g.d_streams, bd.bridge, sbytes, cudaMemcpyHostToDevice, g.stream));
+                    NC_CUDA_CHECK(cudaEventRecord(bd.ev_h2d, g.stream));
+                    bd.has_h2d = true;
                 } else {
                     cudaSetDevice(gprev.dev_id);
                     cudaStreamSynchronize(gprev.stream);
@@ -5081,7 +5263,7 @@ bool NcEngine::forward_input_impl(const int* token_ids, const uint16_t* emb_bf16
                         nc_wide_read_rmsnorm(g.d_streams, bw.moe.d_shortcut_read_logit,
                                              bw.moe.shortcut_pre_norm, g.d_shortcut,
                                              chunk, H, R, cfg_.norm_eps, g.stream, pb, sc_q8);
-                        impl_->queue_moe_router(g, bw.moe, cfg_, g.d_shortcut, chunk, sc_q8);
+                        impl_->queue_moe_router(g, bw.moe, cfg_, g.d_shortcut, chunk, sc_q8, dfast);
                     }
 
                     uint8_t* attn_q8 = dec_q8 ? g.d_act_q8 : nullptr;
@@ -5120,25 +5302,40 @@ bool NcEngine::forward_input_impl(const int* token_ids, const uint16_t* emb_bf16
                         impl_->queue_moe_shared(g, bw.moe, cfg_, g.d_ffn_in, g.d_shared_out, chunk, ffn_q8);
                     }
                 };
-                // GDP blocks do not depend on the position, so their decode / verify segment is the same work every
-                // step: with --cuda-graph it is one graph launch instead of ~20 kernel launches.
-                if (impl_->seg_graphs_on && spec.mixer == MixerKind::GDP && chunk <= 6 && !do_dump) {
-                    const uint64_t key = (uint64_t)b | ((uint64_t)chunk << 16) |
-                                         ((uint64_t)(impl_->record_gdp_hist ? 1 : 0) << 24) | ((uint64_t)(dec_q8 ? 1 : 0) << 25);
-                    if (spec.ffn == FfnKind::MOE) impl_->commit_moe_promotions(bw.moe);
-                    if (!impl_->run_segment(g, key, pre_dispatch, err)) return false;
-                } else {
-                    pre_dispatch();
-                }
-
-                if (spec.ffn == FfnKind::MOE) {
+                // --decode-fast: everything of a MoE block (router, mixer, shared FFN, device-built task pointers, the
+                // batched routed experts, the wide write) enqueues with no host wait, so a GDP block is one graph.
+                auto block_tail = [&]() {
+                    if (spec.ffn != FfnKind::MOE) return;
                     impl_->sync_and_dispatch_moe(g, bw.moe, cfg_, chunk,
                                                  opts_.shortcut_overlap, opts_.promote_thresh,
-                                                 stats_, moe_plan);
+                                                 stats_, moe_plan, dfast);
                     impl_->finish_moe_routed(g, bw.moe, cfg_, g.d_routed_out, chunk, stats_, moe_plan);
                     nc_wide_write(g.d_streams, g.d_routed_out, g.d_shared_out,
                                   bw.ffn_conn.d_write_logit, bw.ffn_conn.d_ret_logit,
                                   cfg_.wide_max_forget, chunk, H, R, g.stream, pb);
+                };
+                // GDP blocks do not depend on the position, so their decode / verify segment is the same work every
+                // step: with --cuda-graph it is one graph launch instead of ~20 kernel launches.
+                bool tail_done = false;
+                if (impl_->seg_graphs_on && spec.mixer == MixerKind::GDP && chunk <= 6 && !do_dump) {
+                    const uint64_t key = (uint64_t)b | ((uint64_t)chunk << 16) |
+                                         ((uint64_t)(impl_->record_gdp_hist ? 1 : 0) << 24) | ((uint64_t)(dec_q8 ? 1 : 0) << 25) |
+                                         ((uint64_t)(dfast ? 1 : 0) << 26);
+                    if (spec.ffn == FfnKind::MOE) impl_->commit_moe_promotions(bw.moe);
+                    if (dfast) {
+                        if (!impl_->run_segment(g, key, [&] { pre_dispatch(); block_tail(); }, err)) return false;
+                        tail_done = true;
+                    } else if (!impl_->run_segment(g, key, pre_dispatch, err)) {
+                        return false;
+                    }
+                } else {
+                    pre_dispatch();
+                }
+                if (!tail_done) block_tail();
+                if (dfast && spec.ffn == FfnKind::MOE) {   // fast path builds no host plan: count the T*K lookups here
+                    const uint64_t lookups = (uint64_t)chunk * (uint64_t)cfg_.num_experts_per_tok;
+                    stats_.total_expert_lookups += lookups;
+                    stats_.vram_expert_hits += lookups;
                 }
 
                 if (do_dump && done == 0 && (b <= 5 || b == cfg_.num_blocks() - 1)) {

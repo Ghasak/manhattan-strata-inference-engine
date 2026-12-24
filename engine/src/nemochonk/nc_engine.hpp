@@ -33,6 +33,7 @@ struct NcEngineOpts {
     int max_ctx = 8192;                 // max KV context length
     int max_chunk = 0;                  // max prefill chunk size (0 = auto: 256..4096 based on VRAM headroom)
     bool chunk_explicit = false;        // --chunk given: the pipelined prefill keeps it instead of planning its own chunk
+    int decode_fast = -1;               // --decode-fast 0|1 (default auto): decode / verify (T <= 6) MoE dispatch without per-layer host waits (device-built task pointers when all experts are VRAM-resident) + async GPU boundary hand-off
     double vram_reserve_gib = 0.375;    // safety VRAM headroom per GPU (384 MiB)
     double vram_experts_cap_gib = -1.0; // <0 = use all remaining VRAM after dense+KV+scratch
     int cpu_threads = 0;                // 0 = auto
