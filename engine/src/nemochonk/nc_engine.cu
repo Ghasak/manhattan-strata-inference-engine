@@ -1226,6 +1226,51 @@ struct NcEngine::Impl {
         return true;
     }
 
+    // --mtp-draft-vocab: compact MTP draft head = the listed rows of the output matrix, copied once at load onto the last GPU.
+    std::vector<int32_t> draft_ids;        // token id of each compact row (empty: drafts use the full head)
+    NcLinearWeight draft_head;             // raw / bf16 point into the last GPU's own allocation (freed with it)
+    bool build_draft_head(GpuCtx& gl, int vocab, const std::string& path, std::string& err) {
+        std::ifstream f(path, std::ios::binary | std::ios::ate);
+        if (!f) { err = "--mtp-draft-vocab: cannot open " + path; return false; }
+        const std::streamoff nbytes = f.tellg();
+        if (nbytes <= 0 || nbytes % 4 != 0 || nbytes / 4 > vocab) {
+            err = "--mtp-draft-vocab: " + path + " must hold 1.." + std::to_string(vocab) + " int32 token ids";
+            return false;
+        }
+        std::vector<int32_t> ids((size_t)(nbytes / 4));
+        f.seekg(0);
+        if (!f.read(reinterpret_cast<char*>(ids.data()), nbytes)) { err = "--mtp-draft-vocab: read failed: " + path; return false; }
+        std::vector<char> seen((size_t)vocab, 0);
+        for (int32_t id : ids) {
+            if (id < 0 || id >= vocab || seen[(size_t)id]) {
+                err = "--mtp-draft-vocab: bad or repeated token id " + std::to_string(id) + " in " + path;
+                return false;
+            }
+            seen[(size_t)id] = 1;
+        }
+        const NcLinearWeight& W = gl.output_w;
+        const uint8_t* src = nullptr;
+        size_t rb = 0;
+        if (W.qtype == NcQuantType::BF16 && W.bf16) { src = reinterpret_cast<const uint8_t*>(W.bf16); rb = (size_t)W.K * 2; }
+        else if (W.qtype != NcQuantType::FP8_B32 && W.raw) { src = W.raw; rb = nc_qtype_row_bytes(W.qtype, W.K); }
+        if (!src || rb == 0 || W.N != vocab) { err = "--mtp-draft-vocab: unsupported output head format"; return false; }
+        uint8_t* dst = gl.dev_alloc<uint8_t>(ids.size() * rb, err);
+        if (!dst) return false;
+        NC_CUDA_CHECK(cudaSetDevice(gl.dev_id));
+        for (size_t i = 0; i < ids.size(); ++i) {
+            NC_CUDA_CHECK(cudaMemcpyAsync(dst + i * rb, src + (size_t)ids[i] * rb, rb, cudaMemcpyDeviceToDevice, gl.stream));
+        }
+        NC_CUDA_CHECK(cudaStreamSynchronize(gl.stream));
+        draft_head = W;
+        draft_head.N = (int)ids.size();
+        draft_head.bf16 = (W.qtype == NcQuantType::BF16) ? reinterpret_cast<__nv_bfloat16*>(dst) : nullptr;
+        if (W.qtype != NcQuantType::BF16) draft_head.raw = dst;
+        draft_ids = std::move(ids);
+        std::fprintf(stderr, "[nc] MTP draft head: %zu of %d tokens (%.1f MiB) from %s\n", draft_ids.size(), vocab,
+                     draft_ids.size() * rb / 1048576.0, path.c_str());
+        return true;
+    }
+
     static constexpr size_t kMaxCheckpoints = 4;
     std::vector<PrefixCheckpoint> checkpoints;
     NcPrefixKvTracker prefix_kv;
@@ -2859,7 +2904,10 @@ struct NcEngine::Impl {
             const bool mxfp4_tc_shape = (!m.slices.empty() && m.slices[0].fmt == ExpertFmt::MXFP4 &&
                                          (cfg.expert_latent_dim & 31) == 0 && (cfg.expert_hidden_dim & 31) == 0);
             const size_t base_gpu_g = (cfg.expert_latent_dim > 1024) ? 4 : 8;
-            const size_t max_gpu_g  = (T >= 32 && nc_tc_ok(g.sm_version) && mxfp4_tc_shape) ? 64 : base_gpu_g;
+            // 64-token groups for the tensor-core kernels (sm >= 80) and for the tiled fp32 kernels (I-006, sm < 80); the
+            // grouped call below passes use_tc / use_tile from the same conditions, so group size and kernel always match.
+            const bool tile_gpu = T >= 32 && !nc_tc_ok(g.sm_version) && nc_mxfp4_tile_enabled() && mxfp4_tc_shape;
+            const size_t max_gpu_g  = (T >= 32 && (nc_tc_ok(g.sm_version) || tile_gpu) && mxfp4_tc_shape) ? 64 : base_gpu_g;
             const size_t max_peer_g = (T >= 32 && peer.active() && nc_tc_ok(peer.sm_version) && mxfp4_tc_shape) ? 64 : base_gpu_g;
 
             GpuGroupPacket* hgp = nullptr;
@@ -3174,11 +3222,13 @@ struct NcEngine::Impl {
                     dp_tk, dp_wt, g.d_moe_inter, g.d_latent_accum,
                     plan.n_gpu_tasks, L, I, cfg.clamp_scale, g.stream);
             } else {
+                const bool mx = !m.slices.empty() && m.slices[0].fmt == ExpertFmt::MXFP4;
                 nc_mxfp4_experts_gpu_grouped(
                     g.d_latent_in, dg_grps, plan.n_gpu_groups,
                     dg_toks, dg_wts, g.d_moe_inter, g.d_latent_accum,
                     L, I, cfg.clamp_scale, g.stream,
-                    (T >= 32 && nc_tc_ok(g.sm_version) && !m.slices.empty() && m.slices[0].fmt == ExpertFmt::MXFP4));
+                    (T >= 32 && nc_tc_ok(g.sm_version) && mx),
+                    (T >= 32 && !nc_tc_ok(g.sm_version) && nc_mxfp4_tile_enabled() && mx));   // = tile_gpu of the plan
             }
         }
 
@@ -4243,6 +4293,7 @@ bool NcEngine::load(const NcEngineOpts& opts, std::string& err) {
         if (!(gl.d_argmax_id    = gl.dev_alloc<int32_t>(64, err))) return false;
         if (!(gl.d_argmax_val   = gl.dev_alloc<float>(64, err))) return false;
         if (!(gl.d_cand_cnt     = gl.dev_alloc<int32_t>(1, err))) return false;
+        if (!opts.mtp_draft_vocab.empty() && !impl_->build_draft_head(gl, cfg_.vocab_size, opts.mtp_draft_vocab, err)) return false;
         if (!(gl.d_cand_val     = gl.dev_alloc<float>(1024, err))) return false;
         if (!(gl.d_cand_id      = gl.dev_alloc<int32_t>(1024 + 64, err))) return false;
 
@@ -5892,17 +5943,23 @@ bool NcEngine::step_mtp_impl(int last_token, int depth, const NcSamplingParams* 
         draft_ids.reserve((size_t)req_depth);
         int cur_tok = last_token;
         __nv_bfloat16* cur_h = gl.d_saved_last_h;
+        // --mtp-draft-vocab: the draft head scores only the listed tokens (a compact copy of their output rows). The verify
+        // pass below keeps the full head, so the emitted tokens follow the target exactly; only acceptance can change.
+        const bool small_head = !impl_->draft_ids.empty();
+        const NcLinearWeight& draft_head = small_head ? impl_->draft_head : gl.output_w;
+        const int dv = small_head ? (int)impl_->draft_ids.size() : cfg_.vocab_size;
 
         for (int d = 0; d < req_depth; ++d) {
             if (m.pos >= opts_.max_ctx) break;
             impl_->run_mtp_step(gl, cfg_, cur_tok, cur_h, gl.d_final_h,
                                 opts_.shortcut_overlap, opts_.promote_thresh, stats_, d > 0);
             cur_h = gl.d_final_h;
-            nc_linear_f32(gl.cublas, gl.d_final_h, gl.output_w, gl.d_logits, 1, gl.d_fp8_deq, gl.stream, nullptr, gl.d_act_q8, gl.fp8_deq_elems);
-            nc_argmax_f32(gl.d_logits, cfg_.vocab_size, gl.d_argmax_id, gl.d_argmax_val, gl.stream);
+            nc_linear_f32(gl.cublas, gl.d_final_h, draft_head, gl.d_logits, 1, gl.d_fp8_deq, gl.stream, nullptr, gl.d_act_q8, gl.fp8_deq_elems);
+            nc_argmax_f32(gl.d_logits, dv, gl.d_argmax_id, gl.d_argmax_val, gl.stream);
             int pred = 0;
             cudaMemcpyAsync(&pred, gl.d_argmax_id, sizeof(int32_t), cudaMemcpyDeviceToHost, gl.stream);
             cudaStreamSynchronize(gl.stream);
+            if (small_head) pred = impl_->draft_ids[(size_t)std::clamp(pred, 0, dv - 1)];
             draft_ids.push_back(pred);
             cur_tok = pred;
         }

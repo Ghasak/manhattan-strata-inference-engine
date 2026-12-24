@@ -7,7 +7,7 @@ recorded in **[RELEASES.md](RELEASES.md)**, ideas in **[IDEAS.md](IDEAS.md)**.
 
 | Item | Meaning |
 |---|---|
-| `master` | released states only, tagged `vX.Y.Z` (first: `v0.0.1`); the default branch |
+| `master` | released states only, tagged `manhattan-vX.Y.Z` (first: `v0.0.1`; from v0.1.0 the `manhattan-` prefix, because upstream tags `v0.1.0` … `v0.2.41` live in the fork too); the default branch |
 | `develop` | the next release |
 | `feature/*`, `release/vX.Y.Z`, `hotfix/vX.Y.Z` | short-lived, merged by pull request |
 | `upstream-main` | mirror of `Niko1221/Strata` `main` |
@@ -17,7 +17,7 @@ recorded in **[RELEASES.md](RELEASES.md)**, ideas in **[IDEAS.md](IDEAS.md)**.
 ## 2. The workflow (one direction only)
 
 ```
- workstation: feature branch ──PR──► develop ──release branch──► master + tag vX.Y.Z ──► rig: fetch ► build ► gate ► switch
+ workstation: feature branch ──PR──► develop ──release branch──► master + tag manhattan-vX.Y.Z ──► rig: fetch ► build ► gate ► switch
 ```
 
 1. Change code only in a working copy of this repository, never directly on the rig.
@@ -25,7 +25,7 @@ recorded in **[RELEASES.md](RELEASES.md)**, ideas in **[IDEAS.md](IDEAS.md)**.
    restores the old path, and is measured A/B in the same session (same card heat).
 3. The rig runs **tagged releases from `master`**. A feature branch may be built on the rig for testing, but it does not
    become the boot default until it is released.
-4. On the rig: `git fetch --tags && git checkout vX.Y.Z`, build with `tools/manhattan/build-nc.sh <new dir>` into a new,
+4. On the rig: `git fetch --tags && git checkout manhattan-vX.Y.Z`, build with `tools/manhattan/build-nc.sh <new dir>` into a new,
    never-reused build directory, run the gates (§4), then point the service at the new build with a new profile.
 
 Never commit private data: host names, IP addresses, gateway URLs, keys, e-mail addresses, chat content.

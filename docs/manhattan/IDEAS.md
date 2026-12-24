@@ -9,18 +9,44 @@ Status: **open** (not started) · **active** (a feature branch exists) · **done
 
 | ID | Idea | Area | Why (evidence) | Expected gain | Files likely touched | Status |
 |---|---|---|---|---|---|---|
-| I-001 | Faster DSA indexer for long prompts (> 64k tokens) | prompt speed | 113k prompt: 988 tok/s vs 1,605 on the previous engine; the indexer scans every earlier key per token | long-prompt PP toward the 28k level | `nc_engine.cu` (DSA mixer), `nc_kernels.cu` | open |
-| I-002 | V100 tensor-core kernels for the MXFP4 verify experts (T = 2…6) | decode speed | the MTP verify step costs ~1.7–2 × a normal step | +5–10 % TGS with MTP | `nc_kernels.cu` | open |
-| I-003 | Cheaper output head on the last V100 | decode speed | `lm_head` GEMV 0.99 ms per token = ~6 % of a token, plus ~2.7 heads per MTP step | +3–6 % TGS | `nc_engine.cu`, `nc_kquant_kernels.cu` | open |
+| I-001 | DSA indexer + top-k for long prompts: thread-per-key scorer (T3), tiled scorer (T5), sampled-threshold top-k, multi-block histogram select for prefill tokens | prompt speed | 113k prompt 988 tok/s vs 1,605 on the previous engine (MEASURED); the indexer scans every earlier key per token; T3 3.5× same bits, T5 1.6× at 230k, sampled top-k 5–6× (CLAIMED) | long-prompt PP toward the 28k level | `nc_engine.cu` (DSA mixer), `nc_kernels.cu` | active (part 1 done in v0.1.0: tiled prefill scorer, 113k PP +14 %; part 2 (top-k select, sampled threshold) open) |
+| I-002 | V100 tensor-core kernels for the MXFP4 verify experts (T = 2…6): WMMA FP16 grouped kernel on sm_70 (QPN2 mma.m8n8k4 alternative) (changes output; opt-in) | decode speed | the MTP verify step costs ~1.7–2 × a normal step | +5–10 % TGS with MTP | `nc_kernels.cu` | open |
 | I-004 | CUDA graphs for the 8 DSA blocks | decode speed | DSA blocks run eagerly because their kernels take the position as an argument | +1–3 % TGS | `nc_engine.cu`, `nc_kernels.cu` | open |
 | I-005 | Better stage balance in prefill | prompt speed | the two busiest P100 stages take ~21 s of a 28k prefill, the V100s ~10 s (they wait); V100s have ~1.2 GiB free | +5–15 % PP if VRAM allows | `--split-blocks`, placement in `nc_engine.cu` | open |
-| I-006 | Faster P100 MXFP4 prefill expert kernel | prompt speed | grouped kernel runs at ~13 % of P100 FP32 peak (instruction bound) | +10–20 % PP | `nc_kernels.cu` | open |
 | I-007 | Take in upstream Strata releases after v0.2.41 | maintenance | upstream moves fast; fixes and new models | — | merge of an upstream tag (MAINTAINING.md §3) | open |
+| I-016 | DSA attention over the indexer list as tiled products for prefill (k_attn5) | prompt speed | Prefill DSA blocks run k_mqa_attn_mqa16 (no TC below sm_80); their tiled kernel 36.2 → 9.3 ms per 2,048-token chunk, FP32, "as exact" (CLAIMED) | +5–15 % PP at ≥28k, mostly at 113k (INFERRED; effort M) | `nc_kernels.cu` (k_mqa_attn_mqa16), `nc_engine.cu` | open |
+| I-018 | Deterministic pick sum + verify-window tiles + graph-internal hits | decode speed | Removes the atomicAdd nondeterminism (known limit); verify T=3 costs ~1.7–2× a T=1 step (MEASURED) vs their 1.3–1.95× (CLAIMED) | +4–8 % TGS with MTP on, +0 without (INFERRED; effort M) | `nc_kernels.cu`, `nc_engine.cu` (decode-fast groups) | open |
+| I-019 | LUT-free MXFP4 decode (nib8_f32) + x-in-register expert kernels | decode speed | MEASURED (micro-bench, P100, 10 picks): Scream-P100's x-in-register shape was 0.53–0.66× (slower) than our v2 kernels; our same-bits variants were ×1.03–1.11 (W1 more rows per CTA, W2 x in registers 4 rows a warp); LUT-free decode not tested | ≈ +1–2 % TGS (INFERRED) | `nc_kernels.cu` | open |
+| I-020 | Column-major DOWN with relu² zero-skip in decode | decode speed | 86 % of relu² units are 0; their DOWN 33.6 → 17.1 µs per token's 10 experts, same bits (CLAIMED); MXFP4 experts ~45–48 % of P100 peak BW (MEASURED) | +4–8 % TGS (INFERRED; effort M–L) | `nc_engine.cu` (expert loader), `nc_kernels.cu` (W2) | open |
+| I-021 | Conversation-lookup drafts with a measured cost gate; MTP-head trade study | decode speed | Their MTP head lost to prompt lookup (86 → 107 tok/s, CLAIMED); our MTP depth 2 ≈ depth 1 (MEASURED) | +2–10 % on edits, 0–2 % fresh (INFERRED; effort M) | `nc_engine.cu`, `spec/` drafter wiring | open |
+| I-022 | Launch-count reduction / fusion in the decode chain | decode speed | Fork per-launch cost model t = 4.1 µs + bytes/560 GB/s; ~20 small kernels per block (MEASURED); measure with nsys first | +1–3 % TGS (INFERRED; effort M) | `nc_kernels.cu`, `nc_engine.cu` | open |
+| I-023 | Register prefetch / chunk lookahead for MQA decode attention on Volta | decode speed | Fork PA_V70_PREFETCH: attention kernel 8–10 % faster at 2K–32K, whole model ~0 (CLAIMED) | +0–1 % TGS (INFERRED; effort S) | `nc_kernels.cu` (k_mqa_attn_mqa16) | open |
+| I-024 | Verify-window expert cap (ECAP) for nc MTP verify + cap/depth/min-p sweep (changes output; opt-in) | decode speed | Verify step ~1.7–2× a T=1 step (MEASURED); T=3 gives 30 picks → cap 16 = 47 % fewer expert rows; fork +16.2/+17.7 % at cap 16/20 on a 4-token window (CLAIMED) | +5–12 % TGS with MTP (INFERRED; effort S) | `nc_kernels.cu`, `nc_engine.cu` (group builders, after router top-k) | open |
+| I-025 | FP16 HFMA2 dense Q8_0 prefill GEMM (k_hgc/k_hg3) + sassfix.py register-bank pass (changes output; opt-in) | prompt speed | P100 dense prefill is cuBLAS SGEMM f32: 35.4 ms vs 20.0 Hgemm vs 22.0 k_hgc (CLAIMED bench); k_hg3 12.0 TFLOPS at 125 W vs 9.3 f32 peak; sassfix +3–4 % (CLAIMED) | +10–25 % PP / TTFT (INFERRED; effort M) | `nc_kquant_kernels.cu`, build post-ptxas step (`sassfix.py`) | open |
+| I-026 | Q8_0 decode GEMV: split q/s layout (one 16-B load per lane), folded-scale fmaf, per-shape layout table, x in smem for verify windows (changes output; opt-in) | decode speed | MEASURED (micro-bench, P100, all dense shapes): M=1 ×1.00–1.12 with the same bits, M=3 (MTP verify) slower ×0.70–0.98; needs a load-time repack (same VRAM) | ≈ +2–3 % TGS if used for M=1 only (INFERRED) | `nc_kquant_kernels.cu`, `nc_engine.cu` (Q8_0 loader) | open |
+| I-027 | sm_70 tensor-core path for the DSA indexer scorer + MQA attention on V100 (FP16 hi/lo split) (changes output; opt-in) | decode speed | V100 stages only; decode verify of the 8 DSA layers could drop 10–30 % of attention time; P100 is the wall | +1–3 % TGS (INFERRED; effort L) | `nc_kernels.cu` (k_mqa_attn_tiled_tc, k_dsa_indexer_scores_tc) | open |
+
+## Open — Flash-Next (main engine)
+
+| ID | Idea | Area | Why (evidence) | Expected gain | Files likely touched | Status |
+|---|---|---|---|---|---|---|
+| I-028 | Cache / staging switches bundle: FNX_PF_STAGE_USED, FNX_CLOCK_K=3, FNX_QSA_STAGE, FNX_MTP_NORM_STREAMS | prompt + decode speed | FNX_PF_STAGE_USED +6–20 % on 404–640-token reads, FNX_CLOCK_K=3 bundle edits +10 %, MTP-norm after 36k read +7.4 % (CLAIMED); same first tokens KL 0; FNX_* names not in our tree | +3–8 % on edits / deep writing, 0–5 % short PP (INFERRED; effort S–M) | `engine/src/prefill/prefill.cpp`, `engine/src/core/` expert cache, `engine/src/kernels/cuda/qsa*`, `engine/src/program/generate.cpp` | open |
+| I-029 | Decode row-kernel shape for gate\|up rows (lane owns a row, tables only in smem; IQ4_XS instantiation) | decode speed | FNX_ROWS_K2560 alone 1.9–2.2× faster; four P100 fresh 81.4 → 88.2 tok/s (+8.4 %), same bits (CLAIMED); our IQ4_XS gate\|up rows are 2560 values = 10 blocks, same shape | +5–10 % TGS on the P100 stages if on the critical path (INFERRED; effort M) | `engine/src/kernels/cuda/iq_kernels.cu`, sm_60 expert dispatch | open |
+| I-030 | Sampled-threshold selection for QSA / long-prompt selection | prompt speed | FNX_QSA_SEL +14.2 % deep reads; k_topk_list_T2 5–6× top-k; k_samp* 4k scores 85 → 11 µs (CLAIMED); applied to QSA past 64k | +3–10 % PP at ≥64k if selection is on the critical path (INFERRED; effort M) | `engine/src/kernels/cuda/qsa_select.cu`, `qsa.cu`, `qsa_prompt_attn.cu` | open |
+| I-031 | sassfix.py register-bank pass on the sm_60 HFMA2 kernels | decode speed | A third of their HFMA2 conflicted; k_gemm +4 % read at 185 W, q4e +2.5 %, m5n k_hg3 11.4 → 12.0 TFLOPS; logits and replies identical (CLAIMED) | +2–5 % on reads / decode attention (INFERRED; effort S–M) | build post-ptxas step; `engine/src/kernels/cuda/qsa_attn_sm60.cuh`, `qsa_prompt_attn.cu`, `prefill/gemm.cu`, `strata_pascal_dp4a.cuh` | open |
+| I-032 | P100 FP16-tile prompt expert GEMM design + 96-row jobs | prompt speed | p100_iq_gemm: HFMA2 7.9 T MAC/s, smem f16 tables, 48-row tiles; 96-row + mode 6 gave +32.7 % on a 36k read, KL 0 (CLAIMED); our P100 has opt-in cuBLAS Hgemm only | +5–15 % PP on the P100 stages (INFERRED; effort L) | `engine/src/prefill/moe_fused_iq.cu`, `prefill/gemm.cu`, `kernels/cuda/iq_kernels.cu` | open |
+| I-033 | Check whether our sm_70 fused_gr.cu already covers STRATA_HC_V100 (one read of w_down per window) | decode speed | Fork: HC down 1.61 → 1.22 ms/window, ms/token 15.9 → 15.1, rel RMS 2e-7 (CLAIMED); our gr_down_multi_kernel already reads across T rows | ~+0.5–1 % decode end-to-end if a gap exists (INFERRED; effort S) | `engine/src/kernels/cuda/fused_gr.cu` (read first) | open |
+| I-034 | STRATA_PA_V70_PREFETCH: next-chunk register double buffer in the Volta prompt-attention kernel | prompt speed | Kernel 1.77 → 1.63 ms at 2K, 2.00 → 1.80 at 32K; whole model neutral 1,093 → 1,090 (CLAIMED) | ≈0–1 % PP (INFERRED; effort S) | `engine/src/kernels/cuda/qsa_prompt_attn.cu` | open |
+| I-035 | STRATA_VERIFY_ECAP direct port: verify-window expert cap (changes output; opt-in) | decode speed | Fork +16.2/+17.7 % at cap 16/20 (spec 4, 2×V100 IQ3_XXS), live +11.5 % (CLAIMED); our --spec 2 → 2 rows, cap 16 drops 4 of the draft row's 10 picks (20 % fewer expert rows) | +3–8 % decode (INFERRED; effort S) | `engine/src/kernels/cuda/verify_kernels.cu`, `engine/src/core/verify.cpp`, `engine/include/strata/kernels/verify_kernels.hpp`, `engine/src/program/generate.cpp` | open |
+| I-036 | Volta default-switch delta from the fork's sm_70 table (GU_SWIGLU, QSA_ROWS, ATTN_DAILY, GR_UP75, EXPDEC, GR_DOWN_TG, DEQUANT_WIDE) (changes output; opt-in) | decode speed | Fork's Volta stack 83.1 vs 74.6 tok/s, +11.4 % (CLAIMED); ours sets those switches on Ampere/Ada/Hopper or not at all; upstream may have dropped them for Volta deliberately | 0–10 % decode, must be measured (INFERRED; effort S) | `engine/src/core/nv_defaults.cpp` (env A/B first) | open |
+| I-037 | STRATA_PF_WMMA_LEAN bundle: ids-gather + weight table in gemm_iq_f16_grouped, MT=2 tile, empty-fragment skip, no Xs/Hh/dq ring (changes output; opt-in) | prompt speed | Fork +4.0 % 8K, +2.2 % 32K, +1.7 % 64K, prompt loan 3.24 → 2.73 GiB/stage (CLAIMED); our kernel takes pre-gathered FP16 X | +2–4 % prompt speed at 8k–64k (INFERRED; effort M) | `engine/src/kernels/cuda/iq_kernels.cu`, `engine/src/prefill/prefill.cpp` | open |
 
 ## Done
 
 | ID | Idea | Release | Result |
 |---|---|---|---|
+| I-006 | Faster P100 MXFP4 prefill expert kernel: tiled fp32 grouped kernel | v0.1.0 (E-014), 2026-12-25 | PP 7,210 / 28,302 / 113,112 tokens: 1,092.9 / 1,243.2 / 1,138.2 → **1,441.3 / 1,490.7 / 1,573.1 tok/s (+31.9 / +19.9 / +38.2 %)**; micro-bench ×3.86 on P100, ×2.08 on V100; decode unchanged |
+| I-015 | MTP draft head over a measured token list (`--mtp-draft-vocab PATH`) | v0.1.0 (E-013), 2026-12-25 | +8.4 % TGS (MTP depth 2, temp 1.0: 73.70 → 79.87 tok/s median, n=4; 32,768 ids cover 99.81 %); drafter off and PP unchanged |
 | I-101 | Pipelined prefill across the six cards | v0.0.1 (E-004, E-005) | 28k: 323 → 928 tok/s |
 | I-102 | Port the main engine's pipe chunk plan | v0.0.1 (E-006) | 28k: 928 → 1,223 tok/s |
 | I-103 | Remove host syncs from decode | v0.0.1 (E-007) | 28 → 0 host waits per token; +2–4 % |
@@ -38,3 +64,54 @@ Status: **open** (not started) · **active** (a feature branch exists) · **done
 | I-012 | FP16 per-expert cuBLAS for P100 prompt experts (main engine) | ~1.5 × slower than the grouped kernel at chunk 512 | 2026-12-24 |
 | I-013 | MTP depth 3 | 66–75 tok/s, swings with acceptance; not better than depth 2 | 2026-12-24 |
 | I-014 | KV cache `q8_0` / `q4_0` | slower than `bf16` on these cards | 2026-12-24 |
+| I-003 | Cheaper output head on the last V100 | output.weight is already Q8_0 (855.6 MB); its 0.99 ms per token is ≈ 96 % of the V100's bandwidth, so a Q8_0 repack gains nothing; the MTP draft heads are already cut by I-015 | 2026-12-24 |
+| I-017 | Host CPU clock + token table in RAM | the host governor is already `performance` with cores at 3,500 MHz; the token table is already read into host RAM at load (`nc_engine.cu:3950`) | 2026-12-24 |
+
+## Idea sources and credits
+
+Sources (file:line in the source repository; Scream-P100 `m5n_*` files live in `engine-m5n/src/`, Strata-V100 paths are relative to its repo root):
+
+- I-001 -> Scream-P100 m5n_pf.cuh:568-640, m5n_pf.cuh:1908-1976, m5n_pf.cuh:642-853, m5n_att.cuh:100-247; Strata-V100 src/kernels/cuda/qsa_select.cu:1096-…, 2951-2960
+- I-016 -> Scream-P100 m5n_pf.cuh:970-1104 (k_attn5_s:980, k_attn5_e:1031, k_attn5_v:1056; k_attn_T4:901)
+- I-017 -> Scream-P100 engine-m5n/tools/cpu_clock_while_busy.py:1-14, m5n.cu:3909-3923
+- I-018 -> Scream-P100 m5n_kern.cuh:993, m5n_kern.cuh:1729, m5n_win.cuh:404-512, m5n_kern.cuh:1222-1299
+- I-019 -> Scream-P100 m5n_kern.cuh:1329-1345, m5n_kern.cuh:1347-1377, m5n_kern.cuh:1391-1417, m5n_kern.cuh:1420-1449, m5n.cu:1242-1262
+- I-020 -> Scream-P100 m5n_kern.cuh:1457-1537 (dnc_core:1460, k_exp_dnc:1528), m5n.cu:752, m5n.cu:778, m5n_pf.cuh:1453-1521
+- I-021 -> Scream-P100 engine-m5n/README.md:211-221, engine-m5n/README.md:445
+- I-022 -> Strata-V100 docs/NVIDIA_V100.md:498-513 (per-launch cost model; STRATA_FUSE_DECODE #1097)
+- I-023 -> Strata-V100 src/kernels/cuda/qsa_prompt_attn.cu:1562-1565, 2533-2541, 1961
+- I-024 -> Strata-V100 src/kernels/cuda/verify_kernels.cu:1844-1929 (ecap_redirect_kernel:1860), src/core/verify.cpp:1962-1974, include/strata/kernels/verify_kernels.hpp:120-124, src/program/generate.cpp:6044-6062, src/kernels/ecap_parity.cpp, docs/NVIDIA_V100.md:1822-1886 (tuning :288-340)
+- I-025 -> Scream-P100 m5n_pf.cuh:2057-2162 (k_hgc), m5n_pf3.cuh:1-131 (k_hg3), m5n.cu:1875-1885, engine-mg/tools/sassfix.py:1-10, engine-q4e/src/q4e_g3.cuh:1-45
+- I-006 -> Scream-P100 m5n_pf.cuh:1600-1698, m5n_pf.cuh:2162-2281, m5n_pf.cuh:2285-2367, m5n_pf.cuh:2370-2468, m5n_pf.cuh:2471-2547, m5n_pf.cuh:2550-2664, m5n.cu:2279-2285, m5n_pf.cuh:1453-1521; Strata-V100 src/kernels/cuda/iq_kernels.cu (dq_iq3_*_half), docs/NVIDIA_V100.md:630-648, src/prefill/moe_fp16tc.cu:64-125
+- I-026 -> Scream-P100 m5n_kern.cuh:1125-1195 (q8w:1134, q8dot16:1139, k_mv3q:1155), m5n_win.cuh:306-367, m5n_win.cuh:87-144, m5n.cu:179, m5n.cu:487, m5n.cu:999-1030
+- I-002 -> Strata-V100 src/ds4/ds4_iq.cu:1081-1218 (set_tc_kernel), src/ds4/ds4_iq.cu:1399-1422 (tc_ok), src/ds4/ds4_iq.cu:1609-1654; alternative src/kernels/cuda/qpn2_nvfp4.cu:1-302, docs/NVFP4.md:285-427
+- I-027 -> Strata-V100 src/kernels/cuda/qsa_prompt_attn.cu:1562-1565, 2533-2541 (prompt_attn_v70_kernel precedent)
+- I-028 -> Scream-P100 docs/SWITCHES.md:31,34,38,45,50,52,56,90,92,93,199, docs/HISTORY.md:47-49, docs/GUIDE.md:337-358
+- I-029 -> Scream-P100 engine/src/p100_moe_rows.cuh:1-8, 837-860, engine/src/p100_moe_rows_k2560.cuh:1-29, docs/SWITCHES.md:50, 199
+- I-030 -> Scream-P100 m5n_pf.cuh:642-853 (k_topk_list_T2:761), m5n_att.cuh:100-247, engine-q4e/src/q4e_pf_read.cuh, engine-q4e/src/q4e_pf.cuh, docs/HISTORY.md:465
+- I-031 -> Scream-P100 engine-mg/tools/sassfix.py:1-10, engine-mg/README.md:199-213
+- I-032 -> Scream-P100 engine/src/p100_iq_gemm.cuh:1-14, engine/src/p100_moe.cu:1-3, engine/src/p100_over.hpp:1-8, docs/GUIDE.md:337-345, docs/HISTORY.md:26, 42
+- I-033 -> Strata-V100 src/kernels/cuda/fused_gr.cu:1279-1440 (hc_v100_on:1420), docs/NVIDIA_V100.md:553-560
+- I-034 -> Strata-V100 src/kernels/cuda/qsa_prompt_attn.cu:1562-1565, 2533-2541, 1961
+- I-035 -> Strata-V100 src/kernels/cuda/verify_kernels.cu:1844-1929 (ecap_redirect_kernel:1860), src/core/verify.cpp:1962-1974, include/strata/kernels/verify_kernels.hpp:120-124, src/program/generate.cpp:6044-6062, src/kernels/ecap_parity.cpp, service/strata-v100.service.d/98-verify-ecap.conf
+- I-036 -> Strata-V100 src/core/nv_defaults.cpp:36-69
+- I-037 -> Strata-V100 src/kernels/cuda/iq_kernels.cu:5581-6465 (kernel 5607-5814), src/prefill/prefill.cpp:1472-1483, 1521, 1843, 1932, 2821, 4680, docs/NVIDIA_V100.md:1600-1644
+
+Credits:
+
+- Idea/technique from Megla123/Scream-P100 (MIT, Megla123), engine-m5n/src/m5n_kern.cuh (LUT-free MXFP4 decode, column-major DOWN, fixed-order sums, Q8_0 dense GEMV)
+- Idea/technique from Megla123/Scream-P100 (MIT, Megla123), engine-m5n/src/m5n_pf.cuh, m5n_pf3.cuh (FP16 HFMA2 dense and expert prefill kernels, DSA indexer/attention, sampled top-k), m5n_win.cuh, m5n_att.cuh
+- Idea/technique from Megla123/Scream-P100 (MIT, Megla123), engine-mg/tools/sassfix.py (register-bank pass), engine-q4e/src/q4e_g3.cuh (k_gemm3)
+- Idea/technique from Megla123/Scream-P100 (MIT, Megla123), engine/src/p100_iq_gemm.cuh, p100_moe_rows.cuh, p100_moe_rows_k2560.cuh (P100 prompt and row expert kernels)
+- Idea/technique from jmnargi/Strata-V100 (MIT, Niko1221 and the Strata contributors; fork changes by Jonathan Nargi and contributors), src/kernels/cuda/verify_kernels.cu (ecap_redirect_kernel, verify_ecap), src/core/verify.cpp, include/strata/kernels/verify_kernels.hpp
+- Idea/technique from jmnargi/Strata-V100 (MIT, Niko1221 and the Strata contributors; fork changes by Jonathan Nargi and contributors), src/kernels/cuda/qsa_select.cu (STRATA_TOPK_COMPACT), qsa_prompt_attn.cu (prompt_attn_v70_kernel, PA_V70_PREFETCH), src/kernels/cuda/iq_kernels.cu (gemm_iq_f16_grouped, WMMA lean)
+- Idea/technique from jmnargi/Strata-V100 (MIT, Niko1221 and the Strata contributors; fork changes by Jonathan Nargi and contributors), src/core/nv_defaults.cpp (sm_70 table), src/prefill/prefill.cpp (wmma_lean), src/kernels/cuda/fused_gr.cu (hc_v100)
+- Idea/technique from jmnargi/Strata-V100 (MIT, Niko1221 and the Strata contributors; fork changes by Jonathan Nargi and contributors), src/inkling2/inkling2_engine.cu + src/kernels/cuda/native_mmvq.cu (STRATA_Q8_HEAD_PACK)
+- Idea/technique from Project Maya (MIT, Peasant Smith and the Project Maya contributors), src/ds4/ds4_iq.cu (set_tc_kernel), via jmnargi/Strata-V100
+- Idea/technique from dnv2003/v100-skinny (Apache-2.0, dnv2003), kernels/skinny_kernels.cu (QPN2 mma8n8k4 dataflow), via jmnargi/Strata-V100 — Apache-2.0 notice, attribution and statement of changes required if this route is taken
+
+Our kernels so far are our own code written from these ideas. A file that ports code from either repository must carry
+the matching header line:
+
+- `Portions from Scream-P100 (https://github.com/Megla123/Scream-P100), MIT License, Copyright (c) 2026 Megla123.`
+- `Adapted from jmnargi/Strata-V100 (MIT, Copyright (c) 2026 Niko1221 and the Strata contributors; fork changes by Jonathan Nargi and contributors).`

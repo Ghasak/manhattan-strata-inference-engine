@@ -2823,6 +2823,107 @@ k_dsa_indexer_scores_tc(const __nv_bfloat16* __restrict__ q_idx,
 #endif
 }
 
+// Lead patch (I-001 part 1, 2026-12-24): tiled fp32 DSA indexer prefill scorer for cards without the sm_80 WMMA path (P100,
+// V100). k_dsa_indexer_scores_vec reads every key row again for every query token (one CTA per 8 keys x 1 token); here a CTA
+// is TQ tokens x 64 keys (TQ * 4 threads, 4 tokens x 4 keys a thread): per head, the 128-dim dot in 4 chunks of 32 dims through
+// smem as fp32, then total += w * relu(dot) in head order (as the vec kernel). Exact fp32 products; the 128-term sum order
+// differs from the vec kernel's shuffle tree, so scores differ in the last bits (max 2.1e-7 of the largest score in the
+// micro-bench) and a top-k pick at an exact near-tie can swap. Micro-bench (P100, 2,048 tokens at ~62k context, 32-token calls
+// as the engine makes them): 107.9 -> 21.3 ms (x5.07, 6.2 TFLOPS).
+template <int TQ>
+__global__ void __launch_bounds__(TQ * 4)
+k_dsa_indexer_scores_tile(const __nv_bfloat16* __restrict__ q_idx, const __nv_bfloat16* __restrict__ w_idx,
+                          const __nv_bfloat16* __restrict__ idx_k_cache, float* __restrict__ scores,
+                          int pos_start, int T, int score_stride, int idx_heads, float w_scale) {
+    constexpr int TK = 64, DC = 32, NT = TQ * 4, LDQ = TQ + 4, LDK = TK + 4;
+    const int t0 = blockIdx.y * TQ, j0 = blockIdx.x * TK;
+    const int tc = min(TQ, T - t0);
+    if (tc <= 0 || j0 > pos_start + t0 + tc - 1) return;   // tile entirely above the causal edge (uniform across the CTA)
+    __shared__ __align__(16) float Qs[DC * LDQ];
+    __shared__ __align__(16) float Ks[DC * LDK];
+    __shared__ float s_w[8][TQ];
+    const int tid = threadIdx.x;
+    for (int i = tid; i < idx_heads * TQ; i += NT) {
+        const int h = i / TQ, q = i % TQ;
+        s_w[h][q] = (q < tc) ? nc_bf16_to_f32_dev(w_idx[(int64_t)(t0 + q) * idx_heads + h]) * w_scale : 0.0f;
+    }
+    // loaders: Q = TQ rows x 4 uint4 (one each), K = 64 rows x 4 uint4 (TK * 4 / NT each); the quarter is fixed within a warp
+    const int qr = tid % TQ, qu = tid / TQ;
+    const bool qon = qr < tc;
+    constexpr int KPER = TK * 4 / NT;
+    int kr[KPER], ku[KPER];
+    bool kon[KPER];
+    #pragma unroll
+    for (int r = 0; r < KPER; ++r) {
+        const int i = tid + r * NT;
+        kr[r] = i % TK; ku[r] = i / TK; kon[r] = j0 + kr[r] < score_stride;
+    }
+    const int ty = tid >> 4, tx = tid & 15;   // math: tokens 4*ty .. +3, keys 4*tx .. +3
+    float tot[4][4];
+    #pragma unroll
+    for (int i = 0; i < 4; ++i)
+        #pragma unroll
+        for (int j = 0; j < 4; ++j) tot[i][j] = 0.0f;
+    for (int h = 0; h < idx_heads; ++h) {
+        float acc[4][4];
+        #pragma unroll
+        for (int i = 0; i < 4; ++i)
+            #pragma unroll
+            for (int j = 0; j < 4; ++j) acc[i][j] = 0.0f;
+        for (int c = 0; c < 4; ++c) {
+            const uint4 qv = qon ? __ldg(reinterpret_cast<const uint4*>(q_idx + ((int64_t)(t0 + qr) * idx_heads + h) * 128 + c * DC) + qu)
+                                 : make_uint4(0u, 0u, 0u, 0u);
+            uint4 kv[KPER];
+            #pragma unroll
+            for (int r = 0; r < KPER; ++r)
+                kv[r] = kon[r] ? __ldg(reinterpret_cast<const uint4*>(idx_k_cache + (int64_t)(j0 + kr[r]) * 128 + c * DC) + ku[r])
+                               : make_uint4(0u, 0u, 0u, 0u);
+            __syncthreads();   // the previous chunk's math is done with Qs / Ks
+            const uint32_t qw[4] = {qv.x, qv.y, qv.z, qv.w};
+            #pragma unroll
+            for (int i = 0; i < 4; ++i) {
+                Qs[(qu * 8 + 2 * i) * LDQ + qr]     = __uint_as_float(qw[i] << 16);
+                Qs[(qu * 8 + 2 * i + 1) * LDQ + qr] = __uint_as_float(qw[i] & 0xFFFF0000u);
+            }
+            #pragma unroll
+            for (int r = 0; r < KPER; ++r) {
+                const uint32_t kw[4] = {kv[r].x, kv[r].y, kv[r].z, kv[r].w};
+                #pragma unroll
+                for (int i = 0; i < 4; ++i) {
+                    Ks[(ku[r] * 8 + 2 * i) * LDK + kr[r]]     = __uint_as_float(kw[i] << 16);
+                    Ks[(ku[r] * 8 + 2 * i + 1) * LDK + kr[r]] = __uint_as_float(kw[i] & 0xFFFF0000u);
+                }
+            }
+            __syncthreads();
+            #pragma unroll
+            for (int d = 0; d < DC; ++d) {
+                const float4 a = *reinterpret_cast<const float4*>(&Qs[d * LDQ + 4 * ty]);
+                const float4 b = *reinterpret_cast<const float4*>(&Ks[d * LDK + 4 * tx]);
+                const float aa[4] = {a.x, a.y, a.z, a.w}, bb[4] = {b.x, b.y, b.z, b.w};
+                #pragma unroll
+                for (int i = 0; i < 4; ++i)
+                    #pragma unroll
+                    for (int j = 0; j < 4; ++j) acc[i][j] = fmaf(aa[i], bb[j], acc[i][j]);
+            }
+        }
+        #pragma unroll
+        for (int i = 0; i < 4; ++i)
+            #pragma unroll
+            for (int j = 0; j < 4; ++j) tot[i][j] = fmaf(s_w[h][4 * ty + i], fmaxf(0.0f, acc[i][j]), tot[i][j]);
+    }
+    #pragma unroll
+    for (int i = 0; i < 4; ++i) {
+        const int q = 4 * ty + i;
+        if (q >= tc) break;
+        const int qpos = pos_start + t0 + q;
+        #pragma unroll
+        for (int j = 0; j < 4; ++j) {
+            const int jj = j0 + 4 * tx + j;
+            if (jj <= qpos) scores[(int64_t)(t0 + q) * score_stride + jj] = tot[i][j];
+        }
+    }
+}
+
 __device__ __forceinline__ uint32_t float_to_ordered_u32(float f) {
     uint32_t u = __float_as_uint(f);
     return (u & 0x80000000u) ? ~u : (u ^ 0x80000000u);
@@ -3047,9 +3148,13 @@ void nc_dsa_indexer_topk(const __nv_bfloat16* q_idx, const __nv_bfloat16* w_idx,
                          const __nv_bfloat16* idx_k_cache,
                          float* score_scratch, int32_t* topk_out,
                          int pos_start, int T, int idx_heads, int idx_dim, int topk,
-                         cudaStream_t stream, uint32_t* topk_scratch, bool use_tc, bool scores_only) {
+                         cudaStream_t stream, uint32_t* topk_scratch, bool use_tc, bool scores_only, bool allow_tile) {
     int max_kv = pos_start + T;
     float w_scale = 1.0f / sqrtf((float)(idx_dim * idx_heads));
+    static const bool tile_env = [] {
+        const char* e = std::getenv("STRATA_NC_DSA_TILE");
+        return !(e != nullptr && e[0] == '0');
+    }();
 #if !defined(STRATA_USE_HIP)
     if (use_tc && T >= 16 && idx_dim == 128 && idx_heads <= 8) {
         dim3 grid_tc((max_kv + 31) / 32, (T + 31) / 32);
@@ -3059,7 +3164,11 @@ void nc_dsa_indexer_topk(const __nv_bfloat16* q_idx, const __nv_bfloat16* w_idx,
 #else
     (void)use_tc;
 #endif
-    {
+    if (allow_tile && tile_env && T >= 16 && idx_dim == 128 && idx_heads <= 8) {
+        dim3 grid_t((max_kv + 63) / 64, (T + 31) / 32);
+        k_dsa_indexer_scores_tile<32><<<grid_t, 128, 0, stream>>>(
+            q_idx, w_idx, idx_k_cache, score_scratch, pos_start, T, max_kv, idx_heads, w_scale);
+    } else {
         dim3 grid((max_kv + 7) / 8, T);
         k_dsa_indexer_scores_vec<<<grid, 128, 0, stream>>>(
             q_idx, w_idx, idx_k_cache, score_scratch, pos_start, max_kv, idx_heads, w_scale);
@@ -4897,17 +5006,149 @@ __global__ void __launch_bounds__(64, 8) k_mxfp4_w2_tc_grouped(
 #endif
 }
 
+// ---- Lead patch (I-006): tiled fp32 grouped MXFP4 prefill kernel (P100 / V100) ----
+// One CTA = one group (<= 64 tokens of one expert) x 64 output rows; K in steps of one MXFP4 block (32 weights). Per step the
+// 64 x 32 weights are decoded ONCE (the grouped kernels' decode, times the block scale: exact fp32 values) into smem, the
+// group's 64 x 32 activations go to smem as fp32, and each of the 256 threads does a 4 x 4 (token x row) fma tile; the next
+// step's global loads are in flight during the math. fp32 accumulate in k order: exact fp32, the sum order differs from the
+// 8-token kernels (last bits; after relu^2 at most one bf16 step of the clamped value). Micro-bench (CT104, 4096-token chunk,
+// 10 picks over 512 experts): P100 416.8 -> 107.9 ms (x3.86, 13 % -> 51 % of fp32 peak), V100 x2.08.
+// MODE 0 = W1: x = latent_in[token id], out = bf16 relu^2 into inter_out[slot]. MODE 1 = W2: x = inter_in[slot],
+// out = atomicAdd(latent_accum[token id], acc * weight[slot]) (as the 8-token kernel).
+__device__ __forceinline__ void nc_mxfp4_word8_f32(uint32_t p, float sc_half, float (&w)[8]) {
+#if !defined(STRATA_USE_HIP) && defined(__CUDA_ARCH__)
+    const uint32_t k0 = p & 0x7777u;
+    const uint32_t lo0 = nc_prmt_u32(0x40008000u, 0x4000c080u, k0);
+    uint32_t hi0 = nc_prmt_u32(0x40403f00u, 0x41414040u, k0);
+    hi0 |= (nc_prmt_u32(0x80808080u, 0x80808080u, p) << 1) & 0x80808080u;
+    const uint32_t p01 = __byte_perm(lo0, hi0, 0x5140u);
+    const uint32_t p23 = __byte_perm(lo0, hi0, 0x7362u);
+    const uint32_t n1 = p >> 16;
+    const uint32_t k1 = n1 & 0x7777u;
+    const uint32_t lo1 = nc_prmt_u32(0x40008000u, 0x4000c080u, k1);
+    uint32_t hi1 = nc_prmt_u32(0x40403f00u, 0x41414040u, k1);
+    hi1 |= (nc_prmt_u32(0x80808080u, 0x80808080u, n1) << 1) & 0x80808080u;
+    const uint32_t p45 = __byte_perm(lo1, hi1, 0x5140u);
+    const uint32_t p67 = __byte_perm(lo1, hi1, 0x7362u);
+    w[0] = __uint_as_float(p01 << 16) * sc_half;  w[1] = __uint_as_float(p01 & 0xffff0000u) * sc_half;
+    w[2] = __uint_as_float(p23 << 16) * sc_half;  w[3] = __uint_as_float(p23 & 0xffff0000u) * sc_half;
+    w[4] = __uint_as_float(p45 << 16) * sc_half;  w[5] = __uint_as_float(p45 & 0xffff0000u) * sc_half;
+    w[6] = __uint_as_float(p67 << 16) * sc_half;  w[7] = __uint_as_float(p67 & 0xffff0000u) * sc_half;
+#else
+    #pragma unroll
+    for (int i = 0; i < 8; ++i) w[i] = d_e2m1_2x_reg(p >> (4 * i)) * sc_half;
+#endif
+}
+
+template <int MODE>
+__global__ void __launch_bounds__(256) k_mxfp4_tile_grouped(
+    const __nv_bfloat16* __restrict__ x_in, const GpuExpertGroup* __restrict__ groups, const int32_t* __restrict__ tok_ids,
+    const float* __restrict__ wts, __nv_bfloat16* __restrict__ out_bf16, float* __restrict__ out_acc,
+    int N, int K, float clamp_scale, float inv_clamp) {
+    constexpr int TM = 64, TN = 64, KS = 32, LDX = TM + 4, LDW = TN + 4;
+    __shared__ __align__(16) float Xs[KS * LDX];
+    __shared__ __align__(16) float Ws[KS * LDW];
+    __shared__ int32_t s_tok[TM];
+    const GpuExpertGroup grp = groups[blockIdx.y];
+    const int cnt = min(grp.count, TM);
+    if (cnt <= 0) return;   // uniform across the CTA, before any barrier
+    const int tid = threadIdx.x;
+    const int row0 = blockIdx.x * TN;
+    if (tid < TM) s_tok[tid] = (tid < cnt) ? tok_ids[grp.tok_offset + tid] : 0;
+    __syncthreads();
+    const int nb = K >> 5;
+    // loader: (lu = tid >> 6: word / quarter 0..3, lr = tid & 63: row / token); lu is fixed within a warp -> no bank conflicts
+    const int lu = tid >> 6, lr = tid & 63;
+    const int wrow = min(row0 + lr, N - 1);
+    const uint8_t* wq  = (MODE == 0) ? grp.w1_packed : grp.w2_packed;
+    const uint8_t* wsc = (MODE == 0) ? grp.w1_scale  : grp.w2_scale;
+    const uint32_t* wsrc = reinterpret_cast<const uint32_t*>(wq + (size_t)wrow * (size_t)(K >> 1)) + lu;
+    const uint8_t* ssrc = wsc + (size_t)wrow * (size_t)nb;
+    const bool xon = lr < cnt;
+    const size_t xrow = (MODE == 0) ? (size_t)s_tok[lr] : (size_t)(grp.tok_offset + lr);
+    const uint4* xsrc = reinterpret_cast<const uint4*>(x_in + xrow * (size_t)K) + lu;
+    uint32_t pw = 0; uint8_t ps = 0; uint4 px = make_uint4(0, 0, 0, 0);
+    auto gload = [&](int kb) {
+        pw = __ldg(wsrc + kb * 4);
+        ps = __ldg(ssrc + kb);
+        px = xon ? __ldg(xsrc + kb * 4) : make_uint4(0, 0, 0, 0);
+    };
+    const int ty = tid >> 4, tx = tid & 15;   // math: tokens 4*ty .. +3, rows 4*tx .. +3
+    float acc[4][4];
+    #pragma unroll
+    for (int i = 0; i < 4; ++i)
+        #pragma unroll
+        for (int j = 0; j < 4; ++j) acc[i][j] = 0.0f;
+    gload(0);
+    for (int kb = 0; kb < nb; ++kb) {
+        __syncthreads();   // the previous step's math is done with Xs / Ws
+        {
+            float w[8];
+            nc_mxfp4_word8_f32(pw, 0.5f * d_e8m0_to_f32(ps), w);
+            #pragma unroll
+            for (int i = 0; i < 8; ++i) Ws[(lu * 8 + i) * LDW + lr] = w[i];
+            const uint32_t xw[4] = {px.x, px.y, px.z, px.w};
+            #pragma unroll
+            for (int i = 0; i < 4; ++i) {
+                Xs[(lu * 8 + 2 * i) * LDX + lr]     = __uint_as_float(xw[i] << 16);
+                Xs[(lu * 8 + 2 * i + 1) * LDX + lr] = __uint_as_float(xw[i] & 0xFFFF0000u);
+            }
+        }
+        __syncthreads();
+        if (kb + 1 < nb) gload(kb + 1);
+        #pragma unroll
+        for (int k = 0; k < KS; ++k) {
+            const float4 xv = *reinterpret_cast<const float4*>(&Xs[k * LDX + 4 * ty]);
+            const float4 wv = *reinterpret_cast<const float4*>(&Ws[k * LDW + 4 * tx]);
+            const float xa[4] = {xv.x, xv.y, xv.z, xv.w}, wa[4] = {wv.x, wv.y, wv.z, wv.w};
+            #pragma unroll
+            for (int i = 0; i < 4; ++i)
+                #pragma unroll
+                for (int j = 0; j < 4; ++j) acc[i][j] = fmaf(xa[i], wa[j], acc[i][j]);
+        }
+    }
+    #pragma unroll
+    for (int i = 0; i < 4; ++i) {
+        const int m = 4 * ty + i;
+        if (m >= cnt) break;
+        #pragma unroll
+        for (int j = 0; j < 4; ++j) {
+            const int r = row0 + 4 * tx + j;
+            if (r >= N) break;
+            if (MODE == 0) out_bf16[(size_t)(grp.tok_offset + m) * N + r] = nc_f32_to_bf16_dev(d_clamped_relu2(acc[i][j], clamp_scale, inv_clamp));
+            else atomicAdd(&out_acc[(size_t)s_tok[m] * N + r], acc[i][j] * wts[grp.tok_offset + m]);
+        }
+    }
+}
+
+bool nc_mxfp4_tile_enabled() {
+    static const bool on = [] {
+        const char* e = std::getenv("STRATA_NC_MXFP4_TILE");
+        return !(e != nullptr && e[0] == '0');
+    }();
+    return on;
+}
+
 void nc_mxfp4_experts_gpu_grouped(
     const __nv_bfloat16* latent_in,
     const GpuExpertGroup* d_groups, int n_groups,
     const int32_t* d_group_tok_ids, const float* d_group_weights,
     __nv_bfloat16* inter_scratch, float* latent_accum,
     int latent_dim, int inter_dim, float clamp_scale, cudaStream_t stream,
-    bool use_tc) {
+    bool use_tc, bool use_tile) {
     if (n_groups <= 0) return;
 #if defined(STRATA_USE_HIP)
     use_tc = false;  // the WMMA grouped kernels are compiled out (empty) on HIP
 #endif
+    if (!use_tc && use_tile && (latent_dim & 31) == 0 && (inter_dim & 31) == 0) {
+        k_mxfp4_tile_grouped<0><<<dim3((inter_dim + 63) / 64, n_groups), 256, 0, stream>>>(
+            latent_in, d_groups, d_group_tok_ids, nullptr, inter_scratch, nullptr,
+            inter_dim, latent_dim, clamp_scale, 1.0f / clamp_scale);
+        k_mxfp4_tile_grouped<1><<<dim3((latent_dim + 63) / 64, n_groups), 256, 0, stream>>>(
+            inter_scratch, d_groups, d_group_tok_ids, d_group_weights, nullptr, latent_accum,
+            latent_dim, inter_dim, clamp_scale, 1.0f / clamp_scale);
+        return;
+    }
     if (use_tc && (latent_dim & 31) == 0 && (inter_dim & 31) == 0) {
         dim3 g1((inter_dim + 31) / 32, n_groups);
         k_mxfp4_w1_tc_grouped<<<g1, 64, 0, stream>>>(

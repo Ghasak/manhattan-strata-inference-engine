@@ -10,11 +10,11 @@ Tesla P100 (sm_60) + V100 (sm_70) cards.** Tuned and measured on one rig with 4 
 
 | | |
 |---|---|
-| **Current release** | [v0.0.1](docs/manhattan/RELEASES.md#v001) — 2026-12-24 |
+| **Current release** | [v0.1.0](docs/manhattan/RELEASES.md#v010) — 2026-12-25 |
 | **Upstream base** | Strata v0.2.41 (`b931c306`) |
 | **Model** | NemoChonk-Nano-95B-A7B (Mistral 5 Nano), UD-Q4_K_XL GGUF + vision (`mmproj`) + MTP drafter |
 | **Cards** | 4 × Tesla P100 (12 / 16 GB) + 2 × Tesla V100-16GB, all 14,848 experts in VRAM |
-| **Headline** | short prompts: **99.5 tok/s** decode, **1.66 s** to the first token (HTTP front end, temp 1.0) |
+| **Headline** | short prompts: **101.4 tok/s** decode, **1.59 s** to the first token (HTTP front end, temp 1.0) |
 
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="docs/manhattan/figures/fig1-system-dark.svg">
@@ -30,15 +30,19 @@ Tesla P100 (sm_60) + V100 (sm_70) cards.** Tuned and measured on one rig with 4 
 
 | Version | Date | Upstream base | Model | Headline | Enhancements | Status |
 |---|---|---|---|---|---|---|
+| [v0.1.0](docs/manhattan/RELEASES.md#v010) | 2026-12-25 | Strata v0.2.41 | NemoChonk-Nano-95B-A7B | Faster prompts (tiled expert + indexer kernels) and decode (draft-word list) | E-013 … E-015 | candidate |
 | [v0.0.1](docs/manhattan/RELEASES.md#v001) | 2026-12-24 | Strata v0.2.41 | NemoChonk-Nano-95B-A7B | First release: 6-card P100 + V100 support | E-001 … E-012 | live |
 
 Every release lists its model, enhancements, ideas, files touched and measurements in
 **[docs/manhattan/RELEASES.md](docs/manhattan/RELEASES.md)**.
 
-## What v0.0.1 adds to Strata
+## What v0.1.0 adds to Strata
 
 | ID | Enhancement | Measured effect |
 |---|---|---|
+| E-013 | MTP draft head over a measured token list (`--mtp-draft-vocab`) | +8.4 % decode at temperature 1.0 (MTP depth 2) |
+| E-014 | Tiled fp32 MXFP4 prefill expert kernel (P100 / V100) | prompt read +19.9 … +38.2 % at 28k–113k tokens |
+| E-015 | Tiled fp32 DSA indexer prefill scorer | 113k prompt read +14.2 % |
 | E-001 | Host-RAM conversation parking for the nc engine | back to a parked chat in 0.3 s instead of 2.9 s |
 | E-002 · E-003 | `--split-blocks` for N GPUs · P2P canary probe | runs on mixed 12 / 16 GB cards; no garbage on hosts with broken P2P |
 | E-004 · E-005 · E-006 | Pipelined prefill + fixes + chunk plan | 28k-token prompt: 323 → 1,223 tok/s |
@@ -53,28 +57,29 @@ Every release lists its model, enhancements, ideas, files touched and measuremen
 
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="docs/manhattan/figures/fig4-speed-dark.svg">
-  <img src="docs/manhattan/figures/fig4-speed-light.svg" alt="Figure 4: decode and prompt-read speed of v0.0.1 vs the rig's previous engine at 703, 28,302 and 113,112 tokens" width="100%">
+  <img src="docs/manhattan/figures/fig4-speed-light.svg" alt="Figure 4: decode and prompt-read speed of v0.1.0 vs the rig's previous engine at 703, 28,302 and 113,112 tokens" width="100%">
 </picture>
 
-| Prompt | v0.0.1 decode / prompt read / first token | Previous engine (Strata v0.2.23, Qwen3.8-Flash-Next) |
+| Prompt | v0.1.0 decode / prompt read / first token | v0.0.1 |
 |---|---|---|
-| 703 tokens | **99.5** / **425** / **1.66 s** | 72.6 / 365 / 2.08 s |
-| 28,302 tokens | **64.4** / 1,241 / 22.8 s | 59.5 / 1,245 / 22.9 s |
-| 113,112 tokens | 53.5 / 988 / 114 s | **64.8** / **1,605** / **71 s** |
+| 703 tokens (n=3) | **101.4** / **442.0** / **1.591 s** | 98.9 / 424.0 / 1.658 s |
+| 28,302 tokens (n=2) | **69.3** / **1,430.2** / **19.82 s** | 68.7 / 1,240.8 / 22.81 s |
+| 113,112 tokens (n=1) | 69.4 / **1,970.7** / **57.4 s** | 50.9 / 1,031.1 / 109.7 s |
 
-Long prompts (> 64k tokens) are the open gap — idea **I-001**.
+Same session, HTTP front end, temperature 1.0 / top_p 0.95, 256 output tokens. The 113k decode jump is one run with a
+different MTP acceptance (0.49 vs 0.77) — not a decode gain. Idea **I-001** continues: the tiled indexer scorer (E-015)
+is in v0.1.0; the top-k select part is open.
 
 ## Ideas tracker (open)
 
 | ID | Idea | Expected gain |
 |---|---|---|
-| I-001 | Faster DSA indexer for prompts > 64k tokens | long-prompt read speed toward the 28k level |
+| I-001 | Faster DSA indexer for long prompts (part 1 done in v0.1.0; part 2: top-k select) | long-prompt read speed |
 | I-002 | V100 tensor-core kernels for the MTP verify experts | +5–10 % decode with MTP |
-| I-003 | Cheaper output head on the last V100 | +3–6 % decode |
 | I-004 | CUDA graphs for the 8 DSA blocks | +1–3 % decode |
 | I-005 | Better prefill stage balance | +5–15 % prompt read |
-| I-006 | Faster P100 MXFP4 prefill expert kernel | +10–20 % prompt read |
 | I-007 | Take in upstream Strata releases after v0.2.41 | fixes, new models |
+| I-016 … I-037 | Ideas from Scream-P100 and Strata-V100 ([IDEAS.md](docs/manhattan/IDEAS.md)) | prompt + decode speed |
 
 Done and rejected ideas, with their measurements: **[docs/manhattan/IDEAS.md](docs/manhattan/IDEAS.md)**.
 
@@ -82,8 +87,8 @@ Done and rejected ideas, with their measurements: **[docs/manhattan/IDEAS.md](do
 
 ```sh
 git clone https://github.com/Ghasak/manhattan-strata-inference-engine.git && cd manhattan-strata-inference-engine
-git checkout v0.0.1
-tools/manhattan/build-nc.sh /opt/builds/manhattan-v0.0.1     # CUDA 12.9, sm_60 + sm_70; writes bin/ + BUILD_INFO.md
+git checkout manhattan-v0.1.0
+tools/manhattan/build-nc.sh /opt/builds/manhattan-v0.1.0     # CUDA 12.9, sm_60 + sm_70; writes bin/ + BUILD_INFO.md
 ```
 
 Run flags, the front-end config and every new flag or kill switch: **[docs/manhattan/README.md](docs/manhattan/README.md)**.
