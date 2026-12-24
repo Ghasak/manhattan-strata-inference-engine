@@ -5892,14 +5892,20 @@ bool NcEngine::step_mtp_impl(int last_token, int depth, const NcSamplingParams* 
         draft_ids.reserve((size_t)req_depth);
         int cur_tok = last_token;
         __nv_bfloat16* cur_h = gl.d_saved_last_h;
+        // --mtp-draft-vocab: the draft head scores only the first `dv` rows of the output matrix (all formats store rows
+        // contiguously). The verify pass below keeps the full head, so the emitted tokens follow the target exactly.
+        const int dv = (opts_.mtp_draft_vocab > 0 && opts_.mtp_draft_vocab < cfg_.vocab_size) ? opts_.mtp_draft_vocab
+                                                                                               : cfg_.vocab_size;
+        NcLinearWeight draft_head = gl.output_w;
+        draft_head.N = dv;
 
         for (int d = 0; d < req_depth; ++d) {
             if (m.pos >= opts_.max_ctx) break;
             impl_->run_mtp_step(gl, cfg_, cur_tok, cur_h, gl.d_final_h,
                                 opts_.shortcut_overlap, opts_.promote_thresh, stats_, d > 0);
             cur_h = gl.d_final_h;
-            nc_linear_f32(gl.cublas, gl.d_final_h, gl.output_w, gl.d_logits, 1, gl.d_fp8_deq, gl.stream, nullptr, gl.d_act_q8, gl.fp8_deq_elems);
-            nc_argmax_f32(gl.d_logits, cfg_.vocab_size, gl.d_argmax_id, gl.d_argmax_val, gl.stream);
+            nc_linear_f32(gl.cublas, gl.d_final_h, draft_head, gl.d_logits, 1, gl.d_fp8_deq, gl.stream, nullptr, gl.d_act_q8, gl.fp8_deq_elems);
+            nc_argmax_f32(gl.d_logits, dv, gl.d_argmax_id, gl.d_argmax_val, gl.stream);
             int pred = 0;
             cudaMemcpyAsync(&pred, gl.d_argmax_id, sizeof(int32_t), cudaMemcpyDeviceToHost, gl.stream);
             cudaStreamSynchronize(gl.stream);
