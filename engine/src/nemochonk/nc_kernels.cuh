@@ -304,7 +304,7 @@ struct GpuExpertGroup {
     const uint8_t* w2_packed;
     const uint8_t* w2_scale;
     int32_t tok_offset;
-    int32_t count;        // 1..8 tokens in this group
+    int32_t count;        // 1..8 tokens in this group (up to 64 on the tensor-core and tiled prefill paths)
 };
 
 // --decode-fast verify (T = 2..6): build the grouped expert packet on the device the way the host grouping does (per
@@ -332,7 +332,12 @@ void nc_mxfp4_experts_gpu_grouped(
     __nv_bfloat16* inter_scratch,
     float* latent_accum,
     int latent_dim, int inter_dim, float clamp_scale,
-    cudaStream_t stream, bool use_tc = false);
+    cudaStream_t stream, bool use_tc = false, bool use_tile = false);
+
+// Lead patch (I-006, 2026-12-24): tiled fp32 grouped MXFP4 prefill kernel for cards without the tensor-core path (sm < 80:
+// P100, V100). Groups of up to 64 tokens of one expert; the planner must build those groups only when this returns true for
+// the card AND the call passes use_tile (same condition). STRATA_NC_MXFP4_TILE=0 turns it off (8-token groups, old kernels).
+bool nc_mxfp4_tile_enabled();
 
 void nc_kquant_experts_gpu_batched(
     NcQuantType w1_qt, NcQuantType w2_qt,
