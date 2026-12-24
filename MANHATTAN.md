@@ -37,5 +37,8 @@ Branch **`manhattan`** (the default branch) = upstream tag **`v0.2.41`** (`b931c
 
 `git log v0.2.41..manhattan` lists them with full descriptions. Upstream `main` is kept as `main` in this fork.
 
+Tested releases (each one built and gated on the rig): **`manhattan-v0.2.41-r1`** — Strata v0.2.41 + 12 patch commits
+(11 nc engine, 1 serve front end); live on the rig since 2026-12-24.
+
 Details, flags, the build recipe, measured numbers and how to take in new upstream releases:
 **[`docs/manhattan/README.md`](docs/manhattan/README.md)** and **[`docs/manhattan/MAINTAINING.md`](docs/manhattan/MAINTAINING.md)**.
