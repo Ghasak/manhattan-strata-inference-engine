@@ -1126,7 +1126,16 @@ struct NcEngine::Impl {
             cudaMemcpyAsync(p->mtp_kv.p + 2 * kc_b, mtp.cache.idx_k_cache, (size_t)p->mtp_pos * idx_row,
                             cudaMemcpyDeviceToHost, g.stream);
         }
-        for (auto& gp : gpus) { cudaSetDevice(gp.dev_id); cudaStreamSynchronize(gp.stream); }
+        bool copy_ok = true;
+        for (auto& gp : gpus) {
+            cudaSetDevice(gp.dev_id);
+            copy_ok = (cudaStreamSynchronize(gp.stream) == cudaSuccess) && copy_ok;
+        }
+        if (cudaGetLastError() != cudaSuccess) copy_ok = false;   // an enqueue that failed (e.g. a bad copy) sets the last error
+        if (!copy_ok) {
+            std::fprintf(stderr, "[ncx] conv-cache: park copy failed for %d tokens, not parked\n", len);
+            return;
+        }
         const size_t need = p->total_bytes();
         const int slots = e.opts_.conv_cache_slots;
         while ((int)parked.size() >= slots || parked_bytes + need > budget) {
@@ -1207,6 +1216,11 @@ struct NcEngine::Impl {
     static constexpr size_t kMaxCheckpoints = 4;
     std::vector<PrefixCheckpoint> checkpoints;
     NcPrefixKvTracker prefix_kv;
+    // After a failed restore / prefill the physical KV may not match the tracker: forget every live prefix.
+    void drop_prefix_tracking() {
+        checkpoints.clear();
+        prefix_kv.clear();
+    }
     std::unique_ptr<strata::spec::SuffixDrafter> suffix_drafter;
     size_t suffix_synced_len = 0;
     double mtp_accept_ema = 0.70;
@@ -4922,7 +4936,13 @@ int NcEngine::reuse_prefix(const int* token_ids, int prompt_len, std::string& er
         impl_->park_live(*this, pk);
         const auto tr0 = std::chrono::steady_clock::now();
         size_t h2d = 0;
-        if (!impl_->restore_parked(*this, *pk, *pk_ck, h2d, err)) return -1;
+        if (!impl_->restore_parked(*this, *pk, *pk_ck, h2d, err)) {
+            // The DSA / MTP KV rows may be half overwritten: forget every live prefix (tracker + checkpoints) so no later
+            // request can reuse them, and start from an empty state. The parked copy itself is untouched.
+            impl_->drop_prefix_tracking();
+            reset_state();
+            return -1;
+        }
         pk->used = ++impl_->park_clock;
         const double tr_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - tr0).count();
         std::fprintf(stderr, "[ncx] conv-cache: restored %d tokens (%.1f MiB H2D) in %.1f ms\n",
@@ -5740,6 +5760,10 @@ bool NcEngine::forward_input_pipelined(const int* token_ids, const uint16_t* emb
     for (int ci = 0; ci < done_tok; ++ci) active_tokens_.push_back(token_ids ? token_ids[ci] : -1);
     if (failed.load()) {
         err = perr.empty() ? std::string("pipelined prefill failed") : perr;
+        // Stages may have run ahead of the last completed chunk (their GDP state / KV is past cur_pos_): the live state is
+        // not consistent, so forget every live prefix and start empty.
+        impl_->drop_prefix_tracking();
+        reset_state();
         return false;
     }
     if (!stop_requested.load() && done_tok != T) {

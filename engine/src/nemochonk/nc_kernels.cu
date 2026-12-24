@@ -4063,6 +4063,9 @@ __global__ void __launch_bounds__(128, 4) k_mxfp4_w1_act_grouped(
     const int sub_lane = threadIdx.x & 7;
     const int row      = blockIdx.x * 16 + sub_wid;
     const int cnt      = grp.count;
+    // Empty group slot (the device-built verify packet pads to T*K slots): nothing to compute, skip the weight reads.
+    // cnt is uniform across the block, so the early return happens before the barrier for every thread.
+    if (cnt <= 0) return;
 
     __shared__ int32_t s_toks[8];
     if (threadIdx.x < cnt) s_toks[threadIdx.x] = group_tok_ids[grp.tok_offset + threadIdx.x];
@@ -4154,7 +4157,7 @@ __global__ void __launch_bounds__(128, 4) k_mxfp4_w2_accum_grouped(
     const int lane = threadIdx.x & 31;
     const int row  = blockIdx.x * 4 + wid;
     const int cnt  = grp.count;
-    if (row >= latent_dim) return;
+    if (row >= latent_dim || cnt <= 0) return;   // empty group slot: no tokens, no weight reads
 
     const int n_blocks = inter_dim >> 5;
     const uint4* wp = reinterpret_cast<const uint4*>(grp.w2_packed + (int64_t)row * (inter_dim >> 1));
