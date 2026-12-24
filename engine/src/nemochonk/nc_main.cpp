@@ -118,6 +118,7 @@ void print_usage() {
         "  --peer-auto 0|1        Peer-Direct: measure both host links at start and make the card on the faster link the\n"
         "                         primary when both cards are alike (default 0: the order given is used)\n"
         "  --split B              Block split index for 2-GPU pipeline (default: auto=21)\n"
+        "  --split-blocks CSV     Block cut points for N GPUs: N-1 increasing block indices, e.g. 5,12,19,26,33 (default: auto by free VRAM)\n"
         "  --ctx N                Max KV context length (default: 8192)\n"
         "  --chunk N              Prefill chunk size (default: 0 = auto 256..4096)\n"
         "  --vram-experts-gb F    Cap VRAM expert cache per GPU in GiB (-1 = auto fill)\n"
@@ -783,6 +784,12 @@ int main(int argc, char** argv) {
         else if (a == "--peer-direct") opts.peer_direct_signal = std::atoi(nx().c_str());
         else if (a == "--peer-auto") peer_auto = std::atoi(nx().c_str()) != 0;
         else if (a == "--split") opts.split_block = std::atoi(nx().c_str());
+        else if (a == "--split-blocks") {
+            if (!parse_csv_ints_strict(nx(), opts.split_blocks)) {
+                std::fprintf(stderr, "ERROR: --split-blocks expects comma-separated block indices (e.g. 5,12,19,26,33)\n");
+                return 2;
+            }
+        }
         else if (a == "--ctx") opts.max_ctx = std::atoi(nx().c_str());
         else if (a == "--chunk") opts.max_chunk = std::max(0, std::atoi(nx().c_str()));
         else if (a == "--vram-experts-gb") opts.vram_experts_cap_gib = std::atof(nx().c_str());

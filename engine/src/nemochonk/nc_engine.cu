@@ -3568,9 +3568,38 @@ bool NcEngine::load(const NcEngineOpts& opts, std::string& err) {
     placement_.expert_vram_gib.assign((size_t)n_gpus, 0.0);
     placement_.vram_slots_per_moe.assign((size_t)n_gpus, 0);
 
+    if (!opts.split_blocks.empty()) {
+        // --split-blocks: one strictly increasing cut point per GPU boundary (N-1 values in 1..n_blocks-1).
+        if (opts.split_block > 0) {
+            err = "--split-blocks cannot be combined with --split";
+            return false;
+        }
+        if ((int)opts.split_blocks.size() != n_gpus - 1) {
+            err = "--split-blocks needs exactly " + std::to_string(n_gpus - 1) + " cut points for " +
+                  std::to_string(n_gpus) + " GPU(s), got " + std::to_string(opts.split_blocks.size());
+            return false;
+        }
+        int prev = 0;
+        for (int c : opts.split_blocks) {
+            if (c <= prev || c >= n_blocks) {
+                err = "--split-blocks needs strictly increasing values in 1.." + std::to_string(n_blocks - 1) +
+                      ", got " + std::to_string(c);
+                return false;
+            }
+            prev = c;
+        }
+    }
+
     if (n_gpus == 1) {
         placement_.block_start[0] = 0;
         placement_.block_end[0]   = n_blocks;
+    } else if (!opts.split_blocks.empty()) {
+        int cur = 0;
+        for (int i = 0; i < n_gpus; ++i) {
+            placement_.block_start[(size_t)i] = cur;
+            cur = (i < n_gpus - 1) ? opts.split_blocks[(size_t)i] : n_blocks;
+            placement_.block_end[(size_t)i] = cur;
+        }
     } else if (n_gpus == 2 && opts.split_block > 0 && opts.split_block < n_blocks) {
         placement_.block_start[0] = 0;
         placement_.block_end[0]   = opts.split_block;
