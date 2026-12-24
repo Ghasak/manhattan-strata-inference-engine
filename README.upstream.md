@@ -1,4 +1,4 @@
-> **Manhattan Strata — a fork of [Strata](https://github.com/Niko1221/Strata)** with patches for NVIDIA Tesla P100 (sm_60) + V100 (sm_70) on the NemoChonk / Mistral 5 Nano engine. What changed, the license and how to build: [MANHATTAN.md](MANHATTAN.md) · [docs/manhattan](docs/manhattan/README.md). Everything below is the upstream README.
+> This is the **upstream Strata README** (Niko1221/Strata, tag v0.2.41), kept unchanged for reference. The landing page of this fork is [README.md](README.md).
 
 <p align="center">
   <picture>
