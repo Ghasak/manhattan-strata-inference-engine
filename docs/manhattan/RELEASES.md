@@ -17,7 +17,7 @@ format. The upstream base is recorded in every row.
 
 ## v0.0.1
 
-*2026-12-24 · tag `v0.0.1` · upstream base Strata v0.2.41 (`b931c306`) · earlier name of the same code: `manhattan-v0.2.41-r1`*
+*2026-12-24 · tag `v0.0.1` · upstream base Strata v0.2.41 (`b931c306`) · released through `release/v0.0.1` · earlier name of the same engine code: `manhattan-v0.2.41-r1`*
 
 **Model:** NemoChonk-Nano-95B-A7B (Mistral 5 Nano), CHiPS-Abliterated **UD-Q4_K_XL** GGUF (2 shards, 53.4 GB) +
 `mmproj-BF16.gguf` (vision) + `mtp-…-Q8_0.gguf` (MTP drafter) + Mistral `tekken.json` tokenizer. Engine: `strata-nemochonk`
