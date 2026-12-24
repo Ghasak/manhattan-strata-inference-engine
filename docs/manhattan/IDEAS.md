@@ -16,6 +16,7 @@ Status: **open** (not started) · **active** (a feature branch exists) · **done
 | I-005 | Better stage balance in prefill | prompt speed | the two busiest P100 stages take ~21 s of a 28k prefill, the V100s ~10 s (they wait); V100s have ~1.2 GiB free | +5–15 % PP if VRAM allows | `--split-blocks`, placement in `nc_engine.cu` | open |
 | I-006 | Faster P100 MXFP4 prefill expert kernel | prompt speed | grouped kernel runs at ~13 % of P100 FP32 peak (instruction bound) | +10–20 % PP | `nc_kernels.cu` | open |
 | I-007 | Take in upstream Strata releases after v0.2.41 | maintenance | upstream moves fast; fixes and new models | — | merge of an upstream tag (MAINTAINING.md §3) | open |
+| I-015 | MTP draft head over a measured token list (`--mtp-draft-vocab PATH`) | decode speed | each MTP draft runs the full 262,144-row head (~1 ms on the last V100); 32,768 measured ids cover 99.81 % of 4 M tokens of code + docs | MEASURED +8.4 % TGS (MTP depth 2, temp 1.0: 73.70 → 79.87 median, n=4); drafter off and PP unchanged | `nc_engine.hpp`, `nc_engine.cu`, `nc_main.cpp`, `tools/manhattan/draft_vocab.py` | active (`feature/nc-mtp-draft-vocab`, next release) |
 
 ## Done
 
