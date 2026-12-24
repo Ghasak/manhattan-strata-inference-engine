@@ -2993,6 +2993,138 @@ __global__ void k_dsa_radix_topk(const float* __restrict__ scores, int score_str
     }
 }
 
+// I-001 part 2 (lead patch 2026-12-25): sampled-threshold top-k for prefill and MTP verify (T > 1) at long context. The
+// one-block radix above makes 4 histogram passes + 2 emit passes over all kv_len scores of a token, with shared atomics on
+// every score (many land in the same bins): ~36 ms per DSA layer per 1,792-token chunk at 113k on a P100. Here: (1) S evenly
+// spaced scores give a threshold thr a bit BELOW the k-th largest (rank ceil(1.25 S k / n) + 8 of the samples); (2) ONE pass
+// keeps every score >= thr (warp-aggregated counter) as a candidate in smem; (3) the exact k-th largest among the candidates
+// (same 8-bit radix, in smem) and the same emit rule (> k-th, then == k-th until k). If the candidates are fewer than k or
+// more than CAP, the block falls back to the full radix over all scores. Every score >= the true k-th largest is a
+// candidate whenever count >= k, so the chosen set is the same as the full radix; only the order of the k indices (atomic
+// order, as before) and the pick among exactly tied scores can differ. STRATA_NC_TOPK_SAMPLED=0 = the old kernel.
+template <typename Get>
+__device__ __forceinline__ uint32_t d_block_kth_key(Get get, int n, int k, uint32_t* hist, uint32_t* s_pref, uint32_t* s_rem) {
+    const int tid = threadIdx.x;
+    __syncthreads();   // callers may still read the previous result
+    if (tid == 0) { *s_pref = 0; *s_rem = (uint32_t)k; }
+    for (int shift = 24; shift >= 0; shift -= 8) {
+        for (int b = tid; b < 256; b += blockDim.x) hist[b] = 0;
+        __syncthreads();
+        const uint32_t pref = *s_pref;
+        const uint32_t mask = (shift == 24) ? 0u : (~0u << (shift + 8));
+        for (int j = tid; j < n; j += blockDim.x) {
+            const uint32_t key = get(j);
+            if ((key & mask) == pref) atomicAdd(&hist[(key >> shift) & 0xFFu], 1u);
+        }
+        __syncthreads();
+        if (tid == 0) {
+            uint32_t rem = *s_rem, chosen = 0;
+            for (int b = 255; b >= 0; --b) {
+                const uint32_t c = hist[b];
+                if (c >= rem) { chosen = (uint32_t)b; break; }
+                rem -= c;
+            }
+            *s_pref = pref | (chosen << shift);
+            *s_rem = rem;
+        }
+        __syncthreads();
+    }
+    const uint32_t r = *s_pref;
+    __syncthreads();
+    return r;
+}
+
+constexpr int NC_TOPK_CAP = 5120, NC_TOPK_SAMPLES = 2048, NC_TOPK_THREADS = 512;
+
+__global__ void __launch_bounds__(NC_TOPK_THREADS) k_dsa_topk_sampled(const float* __restrict__ scores, int score_stride,
+                                                                      int32_t* __restrict__ topk_out, int pos_start, int topk) {
+    const int t = blockIdx.x, tid = threadIdx.x, lane = tid & 31;
+    const int kv_len = pos_start + t + 1;
+    int32_t* dst = topk_out + (int64_t)t * topk;
+    if (kv_len <= topk) {
+        for (int i = tid; i < topk; i += blockDim.x) dst[i] = (i < kv_len) ? i : -1;
+        return;
+    }
+    const float* s_row = scores + (int64_t)t * score_stride;
+    __shared__ uint32_t c_key[NC_TOPK_CAP];
+    __shared__ int32_t c_idx[NC_TOPK_CAP];
+    __shared__ uint32_t hist[256];
+    __shared__ uint32_t s_pref, s_rem, s_cnt, s_wr;
+    if (kv_len >= 4 * topk && 2 * topk <= NC_TOPK_CAP) {
+        constexpr int S = NC_TOPK_SAMPLES;
+        for (int i = tid; i < S; i += blockDim.x)
+            c_key[i] = float_to_ordered_u32(__ldg(s_row + (int)(((long long)i * kv_len) / S)));
+        int r = (int)(((long long)S * topk * 5 + 4LL * kv_len - 1) / (4LL * kv_len)) + 8;
+        if (r > S) r = S;
+        const uint32_t thr = d_block_kth_key([&](int i) { return c_key[i]; }, S, r, hist, &s_pref, &s_rem);
+        if (tid == 0) s_cnt = 0;
+        __syncthreads();
+        const int step = 4 * blockDim.x;
+        for (int j0 = 0; j0 < kv_len; j0 += step) {   // same trip count for every thread (warp ballots below)
+            uint32_t key[4];
+            #pragma unroll
+            for (int u = 0; u < 4; ++u) {
+                const int j = j0 + u * blockDim.x + tid;
+                key[u] = (j < kv_len) ? float_to_ordered_u32(__ldg(s_row + j)) : 0u;
+            }
+            #pragma unroll
+            for (int u = 0; u < 4; ++u) {
+                const int j = j0 + u * blockDim.x + tid;
+                const bool pr = j < kv_len && key[u] >= thr;
+                const unsigned bm = __ballot_sync(0xFFFFFFFFu, pr);
+                if (bm != 0u) {
+                    const int leader = __ffs(bm) - 1;
+                    uint32_t base = 0;
+                    if (lane == leader) base = atomicAdd(&s_cnt, (uint32_t)__popc(bm));
+                    base = __shfl_sync(0xFFFFFFFFu, base, leader);
+                    if (pr) {
+                        const uint32_t p = base + (uint32_t)__popc(bm & ((1u << lane) - 1u));
+                        if (p < (uint32_t)NC_TOPK_CAP) { c_key[p] = key[u]; c_idx[p] = j; }
+                    }
+                }
+            }
+        }
+        __syncthreads();
+        const uint32_t n = s_cnt;
+        if (n >= (uint32_t)topk && n <= (uint32_t)NC_TOPK_CAP) {   // uniform across the block
+            const uint32_t kth = d_block_kth_key([&](int i) { return c_key[i]; }, (int)n, topk, hist, &s_pref, &s_rem);
+            if (tid == 0) s_wr = 0;
+            __syncthreads();
+            for (int i = tid; i < (int)n; i += blockDim.x)
+                if (c_key[i] > kth) { const uint32_t p = atomicAdd(&s_wr, 1u); if ((int)p < topk) dst[p] = c_idx[i]; }
+            __syncthreads();
+            for (int i = tid; i < (int)n; i += blockDim.x)
+                if (c_key[i] == kth) { const uint32_t p = atomicAdd(&s_wr, 1u); if ((int)p < topk) dst[p] = c_idx[i]; }
+            return;
+        }
+    }
+    // fallback: the full radix over all scores (the old kernel's rule)
+    const uint32_t kth = d_block_kth_key([&](int j) { return float_to_ordered_u32(__ldg(s_row + j)); }, kv_len, topk,
+                                         hist, &s_pref, &s_rem);
+    if (tid == 0) s_wr = 0;
+    __syncthreads();
+    for (int j = tid; j < kv_len; j += blockDim.x)
+        if (float_to_ordered_u32(__ldg(s_row + j)) > kth) { const uint32_t p = atomicAdd(&s_wr, 1u); if ((int)p < topk) dst[p] = j; }
+    __syncthreads();
+    for (int j = tid; j < kv_len; j += blockDim.x)
+        if (float_to_ordered_u32(__ldg(s_row + j)) == kth) { const uint32_t p = atomicAdd(&s_wr, 1u); if ((int)p < topk) dst[p] = j; }
+}
+
+void nc_dsa_topk_from_scores(const float* scores, int score_stride, int32_t* topk_out, int pos_start, int T, int topk,
+                             bool sampled, cudaStream_t stream) {
+    if (T <= 0) return;
+    if (sampled) k_dsa_topk_sampled<<<T, NC_TOPK_THREADS, 0, stream>>>(scores, score_stride, topk_out, pos_start, topk);
+    else k_dsa_radix_topk<<<T, 256, 0, stream>>>(scores, score_stride, topk_out, pos_start, topk);
+}
+
+bool nc_topk_sampled_enabled() {
+    static const bool on = [] {
+        const char* e = std::getenv("STRATA_NC_TOPK_SAMPLED");
+        return !(e != nullptr && e[0] == '0');
+    }();
+    return on;
+}
+
 // Multi-block 11-bit parallel radix Top-K for long-context decode (kv_len up to 262,144+ in ~20 us!)
 // topk_scratch layout: [0..2047] g_hist, [2048..2051] g_meta {bound_bin, rem, out_cnt, cand_cnt}, [2052..] g_cand_idx
 __global__ void __launch_bounds__(256, 2)
@@ -3186,6 +3318,8 @@ void nc_dsa_indexer_topk(const __nv_bfloat16* q_idx, const __nv_bfloat16* w_idx,
         k_dsa_find_bin11<<<1, 256, 0, stream>>>(g_hist, g_meta, topk);
         k_dsa_emit11<<<nb, 256, 0, stream>>>(score_scratch, max_kv, topk, g_meta, topk_out, g_cand);
         k_dsa_finish11<<<1, 256, 0, stream>>>(score_scratch, topk, g_meta, topk_out, g_cand);
+    } else if (nc_topk_sampled_enabled() && max_kv >= 4 * topk && 2 * topk <= NC_TOPK_CAP) {
+        k_dsa_topk_sampled<<<T, NC_TOPK_THREADS, 0, stream>>>(score_scratch, max_kv, topk_out, pos_start, topk);
     } else {
         k_dsa_radix_topk<<<T, 256, 0, stream>>>(
             score_scratch, max_kv, topk_out, pos_start, topk);

@@ -2073,6 +2073,64 @@ static bool test_dsa_indexer_tile_parity() {
     return pass;
 }
 
+// I-001 part 2: the sampled-threshold top-k against the old one-block radix on the same score matrix. Cases: random
+// distinct scores at 20k and 120k context (sets must be equal), scores rising with position (recent keys win), coarse scores
+// with many exact ties (the chosen values must be equal), all scores equal (forces the full-radix fallback), short rows.
+static bool test_dsa_topk_sampled_parity() {
+    std::mt19937 rng(4242);
+    const int topk = 2048, T = 5;
+    bool ok = true;
+    auto run_case = [&](const char* name, int pos_start, int kind) {
+        const int stride = pos_start + T;
+        std::vector<float> sc((size_t)T * stride, 0.0f);
+        std::normal_distribution<float> nd(0.0f, 1.0f);
+        for (int t = 0; t < T; ++t)
+            for (int j = 0; j < pos_start + t + 1; ++j) {
+                float v = nd(rng);
+                if (kind == 1) v = 0.0001f * (float)j + 0.5f * v;   // recent keys score higher
+                if (kind == 2) v = std::round(v * 4.0f) / 4.0f;      // many exact ties
+                if (kind == 3) v = 1.0f;                            // all equal
+                sc[(size_t)t * stride + j] = v;
+            }
+        float* ds; int32_t *da, *db;
+        cudaMalloc(&ds, sc.size() * 4); cudaMalloc(&da, (size_t)T * topk * 4); cudaMalloc(&db, (size_t)T * topk * 4);
+        cudaMemcpy(ds, sc.data(), sc.size() * 4, cudaMemcpyHostToDevice);
+        nc_dsa_topk_from_scores(ds, stride, da, pos_start, T, topk, false, 0);
+        nc_dsa_topk_from_scores(ds, stride, db, pos_start, T, topk, true, 0);
+        const cudaError_t err = cudaDeviceSynchronize();
+        std::vector<int32_t> a((size_t)T * topk), b((size_t)T * topk);
+        cudaMemcpy(a.data(), da, a.size() * 4, cudaMemcpyDeviceToHost);
+        cudaMemcpy(b.data(), db, b.size() * 4, cudaMemcpyDeviceToHost);
+        bool same = err == cudaSuccess;
+        for (int t = 0; t < T && same; ++t) {
+            std::vector<int32_t> ra(a.begin() + (size_t)t * topk, a.begin() + (size_t)(t + 1) * topk);
+            std::vector<int32_t> rb(b.begin() + (size_t)t * topk, b.begin() + (size_t)(t + 1) * topk);
+            std::sort(ra.begin(), ra.end()); std::sort(rb.begin(), rb.end());
+            if (kind >= 2) {   // ties: compare the chosen values, and that the indices are valid and distinct
+                std::vector<float> va, vb;
+                for (int i = 0; i < topk; ++i) {
+                    if (ra[i] >= 0) va.push_back(sc[(size_t)t * stride + ra[i]]);
+                    if (rb[i] >= 0) vb.push_back(sc[(size_t)t * stride + rb[i]]);
+                }
+                std::sort(va.begin(), va.end()); std::sort(vb.begin(), vb.end());
+                same = va == vb && std::adjacent_find(rb.begin(), rb.end()) == rb.end();
+            } else {
+                same = ra == rb;
+            }
+        }
+        std::printf("[%s] DSA top-k sampled vs radix (I-001 part 2) %s, ctx %d\n", same ? "PASS" : "FAIL", name, pos_start);
+        cudaFree(ds); cudaFree(da); cudaFree(db);
+        ok &= same;
+    };
+    run_case("random", 20000, 0);
+    run_case("random", 120000, 0);
+    run_case("rising with position", 60000, 1);
+    run_case("many ties", 40000, 2);
+    run_case("all equal (fallback)", 10000, 3);
+    run_case("short rows", 1000, 0);
+    return ok;
+}
+
 static bool test_dense_bf16_prefill_cache() {
     if (!nc_device_has_bf16_tc(0)) {
         std::printf("[PASS/CHECK] Dense BF16 Prefill Cache: skipped on sm_%d (< sm_80)\n", nc_device_sm_version(0));
@@ -3170,6 +3228,7 @@ int main() {
     ok &= test_mmproj_gguf();
     ok &= test_dsa_indexer_tc_parity();
     ok &= test_dsa_indexer_tile_parity();
+    ok &= test_dsa_topk_sampled_parity();
     ok &= test_dense_bf16_prefill_cache();
     ok &= test_dsa_kv_quant_parity();
     ok &= test_mtp_spec_sampling_single_step();

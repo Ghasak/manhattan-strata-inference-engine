@@ -250,6 +250,11 @@ void nc_kv_cache_append(const __nv_bfloat16* k, const __nv_bfloat16* v,
 void nc_idx_k_cache_append(const __nv_bfloat16* k_idx, __nv_bfloat16* idx_k_cache,
                            int pos_start, int T, int idx_dim, cudaStream_t stream);
 
+// I-001 part 2: sampled-threshold top-k for T > 1 at long context (STRATA_NC_TOPK_SAMPLED=0 = the old one-block radix).
+bool nc_topk_sampled_enabled();
+// Test hook: top-k of a score matrix (row t holds pos_start + t + 1 scores) with the old radix or the sampled kernel.
+void nc_dsa_topk_from_scores(const float* scores, int score_stride, int32_t* topk_out, int pos_start, int T, int topk,
+                             bool sampled, cudaStream_t stream);
 void nc_dsa_indexer_topk(const __nv_bfloat16* q_idx, const __nv_bfloat16* w_idx,
                          const __nv_bfloat16* idx_k_cache,
                          float* score_scratch, int32_t* topk_out,
