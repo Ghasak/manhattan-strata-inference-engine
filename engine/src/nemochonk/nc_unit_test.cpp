@@ -711,7 +711,7 @@ static void bench_w2t_decode() {
     cudaMemcpy(dtok, tok.data(), 120, cudaMemcpyHostToDevice);
     cudaEvent_t e0, e1; cudaEventCreate(&e0); cudaEventCreate(&e1);
     const int iters = 200;
-    for (int mode = 0; mode < 2; ++mode) {          // 0 = batched 10 tasks, 1 = grouped 30 x 1 token
+    for (int mode = 0; mode < 3; ++mode) {          // 0 = batched 10 tasks, 1 = grouped 30 x 1 token, 2 = batched 30 tasks
         const int n = mode == 0 ? 10 : 30;
         for (int w = 0; w < 2; ++w) {
             const uint8_t* base = w ? dcol : drow;
@@ -725,7 +725,7 @@ static void bench_w2t_decode() {
             cudaMemcpy(dptr, pp.data(), pp.size() * sizeof(void*), cudaMemcpyHostToDevice);
             cudaMemcpy(dgrp, hg.data(), hg.size() * sizeof(GpuExpertGroup), cudaMemcpyHostToDevice);
             auto call = [&]() {
-                if (mode == 0)
+                if (mode != 1)
                     nc_mxfp4_experts_gpu_batched(dlat, dptr, dptr + 30, dptr + 60, dptr + 90, dtok, dwts, dinter, dacc,
                                                  n, L, I, 16.0f, 0, w != 0, dpart, NC_W2T_PART_ROWS);
                 else
@@ -742,7 +742,7 @@ static void bench_w2t_decode() {
             cudaMemcpy(h.data(), dinter, h.size() * 2, cudaMemcpyDeviceToHost);
             size_t z = 0; for (auto v : h) z += (v & 0x7FFF) == 0;
             std::printf("[BENCH] decode experts %s %2d %s: %8.1f us/call (relu^2 zeros %.1f %%)\n",
-                        mode == 0 ? "batched" : "grouped", n, w ? "column (I-020)" : "row           ",
+                        mode != 1 ? "batched" : "grouped", n, w ? "column (I-020)" : "row           ",
                         1000.0 * ms / iters, 100.0 * (double)z / (double)h.size());
         }
     }
