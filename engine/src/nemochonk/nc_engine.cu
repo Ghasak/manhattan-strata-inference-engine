@@ -2904,7 +2904,10 @@ struct NcEngine::Impl {
             const bool mxfp4_tc_shape = (!m.slices.empty() && m.slices[0].fmt == ExpertFmt::MXFP4 &&
                                          (cfg.expert_latent_dim & 31) == 0 && (cfg.expert_hidden_dim & 31) == 0);
             const size_t base_gpu_g = (cfg.expert_latent_dim > 1024) ? 4 : 8;
-            const size_t max_gpu_g  = (T >= 32 && nc_tc_ok(g.sm_version) && mxfp4_tc_shape) ? 64 : base_gpu_g;
+            // 64-token groups for the tensor-core kernels (sm >= 80) and for the tiled fp32 kernels (I-006, sm < 80); the
+            // grouped call below passes use_tc / use_tile from the same conditions, so group size and kernel always match.
+            const bool tile_gpu = T >= 32 && !nc_tc_ok(g.sm_version) && nc_mxfp4_tile_enabled() && mxfp4_tc_shape;
+            const size_t max_gpu_g  = (T >= 32 && (nc_tc_ok(g.sm_version) || tile_gpu) && mxfp4_tc_shape) ? 64 : base_gpu_g;
             const size_t max_peer_g = (T >= 32 && peer.active() && nc_tc_ok(peer.sm_version) && mxfp4_tc_shape) ? 64 : base_gpu_g;
 
             GpuGroupPacket* hgp = nullptr;
@@ -3219,11 +3222,13 @@ struct NcEngine::Impl {
                     dp_tk, dp_wt, g.d_moe_inter, g.d_latent_accum,
                     plan.n_gpu_tasks, L, I, cfg.clamp_scale, g.stream);
             } else {
+                const bool mx = !m.slices.empty() && m.slices[0].fmt == ExpertFmt::MXFP4;
                 nc_mxfp4_experts_gpu_grouped(
                     g.d_latent_in, dg_grps, plan.n_gpu_groups,
                     dg_toks, dg_wts, g.d_moe_inter, g.d_latent_accum,
                     L, I, cfg.clamp_scale, g.stream,
-                    (T >= 32 && nc_tc_ok(g.sm_version) && !m.slices.empty() && m.slices[0].fmt == ExpertFmt::MXFP4));
+                    (T >= 32 && nc_tc_ok(g.sm_version) && mx),
+                    (T >= 32 && !nc_tc_ok(g.sm_version) && nc_mxfp4_tile_enabled() && mx));   // = tile_gpu of the plan
             }
         }
 

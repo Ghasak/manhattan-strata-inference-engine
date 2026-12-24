@@ -4897,17 +4897,149 @@ __global__ void __launch_bounds__(64, 8) k_mxfp4_w2_tc_grouped(
 #endif
 }
 
+// ---- Lead patch (I-006): tiled fp32 grouped MXFP4 prefill kernel (P100 / V100) ----
+// One CTA = one group (<= 64 tokens of one expert) x 64 output rows; K in steps of one MXFP4 block (32 weights). Per step the
+// 64 x 32 weights are decoded ONCE (the grouped kernels' decode, times the block scale: exact fp32 values) into smem, the
+// group's 64 x 32 activations go to smem as fp32, and each of the 256 threads does a 4 x 4 (token x row) fma tile; the next
+// step's global loads are in flight during the math. fp32 accumulate in k order: exact fp32, the sum order differs from the
+// 8-token kernels (last bits; after relu^2 at most one bf16 step of the clamped value). Micro-bench (CT104, 4096-token chunk,
+// 10 picks over 512 experts): P100 416.8 -> 107.9 ms (x3.86, 13 % -> 51 % of fp32 peak), V100 x2.08.
+// MODE 0 = W1: x = latent_in[token id], out = bf16 relu^2 into inter_out[slot]. MODE 1 = W2: x = inter_in[slot],
+// out = atomicAdd(latent_accum[token id], acc * weight[slot]) (as the 8-token kernel).
+__device__ __forceinline__ void nc_mxfp4_word8_f32(uint32_t p, float sc_half, float (&w)[8]) {
+#if !defined(STRATA_USE_HIP) && defined(__CUDA_ARCH__)
+    const uint32_t k0 = p & 0x7777u;
+    const uint32_t lo0 = nc_prmt_u32(0x40008000u, 0x4000c080u, k0);
+    uint32_t hi0 = nc_prmt_u32(0x40403f00u, 0x41414040u, k0);
+    hi0 |= (nc_prmt_u32(0x80808080u, 0x80808080u, p) << 1) & 0x80808080u;
+    const uint32_t p01 = __byte_perm(lo0, hi0, 0x5140u);
+    const uint32_t p23 = __byte_perm(lo0, hi0, 0x7362u);
+    const uint32_t n1 = p >> 16;
+    const uint32_t k1 = n1 & 0x7777u;
+    const uint32_t lo1 = nc_prmt_u32(0x40008000u, 0x4000c080u, k1);
+    uint32_t hi1 = nc_prmt_u32(0x40403f00u, 0x41414040u, k1);
+    hi1 |= (nc_prmt_u32(0x80808080u, 0x80808080u, n1) << 1) & 0x80808080u;
+    const uint32_t p45 = __byte_perm(lo1, hi1, 0x5140u);
+    const uint32_t p67 = __byte_perm(lo1, hi1, 0x7362u);
+    w[0] = __uint_as_float(p01 << 16) * sc_half;  w[1] = __uint_as_float(p01 & 0xffff0000u) * sc_half;
+    w[2] = __uint_as_float(p23 << 16) * sc_half;  w[3] = __uint_as_float(p23 & 0xffff0000u) * sc_half;
+    w[4] = __uint_as_float(p45 << 16) * sc_half;  w[5] = __uint_as_float(p45 & 0xffff0000u) * sc_half;
+    w[6] = __uint_as_float(p67 << 16) * sc_half;  w[7] = __uint_as_float(p67 & 0xffff0000u) * sc_half;
+#else
+    #pragma unroll
+    for (int i = 0; i < 8; ++i) w[i] = d_e2m1_2x_reg(p >> (4 * i)) * sc_half;
+#endif
+}
+
+template <int MODE>
+__global__ void __launch_bounds__(256) k_mxfp4_tile_grouped(
+    const __nv_bfloat16* __restrict__ x_in, const GpuExpertGroup* __restrict__ groups, const int32_t* __restrict__ tok_ids,
+    const float* __restrict__ wts, __nv_bfloat16* __restrict__ out_bf16, float* __restrict__ out_acc,
+    int N, int K, float clamp_scale, float inv_clamp) {
+    constexpr int TM = 64, TN = 64, KS = 32, LDX = TM + 4, LDW = TN + 4;
+    __shared__ __align__(16) float Xs[KS * LDX];
+    __shared__ __align__(16) float Ws[KS * LDW];
+    __shared__ int32_t s_tok[TM];
+    const GpuExpertGroup grp = groups[blockIdx.y];
+    const int cnt = min(grp.count, TM);
+    if (cnt <= 0) return;   // uniform across the CTA, before any barrier
+    const int tid = threadIdx.x;
+    const int row0 = blockIdx.x * TN;
+    if (tid < TM) s_tok[tid] = (tid < cnt) ? tok_ids[grp.tok_offset + tid] : 0;
+    __syncthreads();
+    const int nb = K >> 5;
+    // loader: (lu = tid >> 6: word / quarter 0..3, lr = tid & 63: row / token); lu is fixed within a warp -> no bank conflicts
+    const int lu = tid >> 6, lr = tid & 63;
+    const int wrow = min(row0 + lr, N - 1);
+    const uint8_t* wq  = (MODE == 0) ? grp.w1_packed : grp.w2_packed;
+    const uint8_t* wsc = (MODE == 0) ? grp.w1_scale  : grp.w2_scale;
+    const uint32_t* wsrc = reinterpret_cast<const uint32_t*>(wq + (size_t)wrow * (size_t)(K >> 1)) + lu;
+    const uint8_t* ssrc = wsc + (size_t)wrow * (size_t)nb;
+    const bool xon = lr < cnt;
+    const size_t xrow = (MODE == 0) ? (size_t)s_tok[lr] : (size_t)(grp.tok_offset + lr);
+    const uint4* xsrc = reinterpret_cast<const uint4*>(x_in + xrow * (size_t)K) + lu;
+    uint32_t pw = 0; uint8_t ps = 0; uint4 px = make_uint4(0, 0, 0, 0);
+    auto gload = [&](int kb) {
+        pw = __ldg(wsrc + kb * 4);
+        ps = __ldg(ssrc + kb);
+        px = xon ? __ldg(xsrc + kb * 4) : make_uint4(0, 0, 0, 0);
+    };
+    const int ty = tid >> 4, tx = tid & 15;   // math: tokens 4*ty .. +3, rows 4*tx .. +3
+    float acc[4][4];
+    #pragma unroll
+    for (int i = 0; i < 4; ++i)
+        #pragma unroll
+        for (int j = 0; j < 4; ++j) acc[i][j] = 0.0f;
+    gload(0);
+    for (int kb = 0; kb < nb; ++kb) {
+        __syncthreads();   // the previous step's math is done with Xs / Ws
+        {
+            float w[8];
+            nc_mxfp4_word8_f32(pw, 0.5f * d_e8m0_to_f32(ps), w);
+            #pragma unroll
+            for (int i = 0; i < 8; ++i) Ws[(lu * 8 + i) * LDW + lr] = w[i];
+            const uint32_t xw[4] = {px.x, px.y, px.z, px.w};
+            #pragma unroll
+            for (int i = 0; i < 4; ++i) {
+                Xs[(lu * 8 + 2 * i) * LDX + lr]     = __uint_as_float(xw[i] << 16);
+                Xs[(lu * 8 + 2 * i + 1) * LDX + lr] = __uint_as_float(xw[i] & 0xFFFF0000u);
+            }
+        }
+        __syncthreads();
+        if (kb + 1 < nb) gload(kb + 1);
+        #pragma unroll
+        for (int k = 0; k < KS; ++k) {
+            const float4 xv = *reinterpret_cast<const float4*>(&Xs[k * LDX + 4 * ty]);
+            const float4 wv = *reinterpret_cast<const float4*>(&Ws[k * LDW + 4 * tx]);
+            const float xa[4] = {xv.x, xv.y, xv.z, xv.w}, wa[4] = {wv.x, wv.y, wv.z, wv.w};
+            #pragma unroll
+            for (int i = 0; i < 4; ++i)
+                #pragma unroll
+                for (int j = 0; j < 4; ++j) acc[i][j] = fmaf(xa[i], wa[j], acc[i][j]);
+        }
+    }
+    #pragma unroll
+    for (int i = 0; i < 4; ++i) {
+        const int m = 4 * ty + i;
+        if (m >= cnt) break;
+        #pragma unroll
+        for (int j = 0; j < 4; ++j) {
+            const int r = row0 + 4 * tx + j;
+            if (r >= N) break;
+            if (MODE == 0) out_bf16[(size_t)(grp.tok_offset + m) * N + r] = nc_f32_to_bf16_dev(d_clamped_relu2(acc[i][j], clamp_scale, inv_clamp));
+            else atomicAdd(&out_acc[(size_t)s_tok[m] * N + r], acc[i][j] * wts[grp.tok_offset + m]);
+        }
+    }
+}
+
+bool nc_mxfp4_tile_enabled() {
+    static const bool on = [] {
+        const char* e = std::getenv("STRATA_NC_MXFP4_TILE");
+        return !(e != nullptr && e[0] == '0');
+    }();
+    return on;
+}
+
 void nc_mxfp4_experts_gpu_grouped(
     const __nv_bfloat16* latent_in,
     const GpuExpertGroup* d_groups, int n_groups,
     const int32_t* d_group_tok_ids, const float* d_group_weights,
     __nv_bfloat16* inter_scratch, float* latent_accum,
     int latent_dim, int inter_dim, float clamp_scale, cudaStream_t stream,
-    bool use_tc) {
+    bool use_tc, bool use_tile) {
     if (n_groups <= 0) return;
 #if defined(STRATA_USE_HIP)
     use_tc = false;  // the WMMA grouped kernels are compiled out (empty) on HIP
 #endif
+    if (!use_tc && use_tile && (latent_dim & 31) == 0 && (inter_dim & 31) == 0) {
+        k_mxfp4_tile_grouped<0><<<dim3((inter_dim + 63) / 64, n_groups), 256, 0, stream>>>(
+            latent_in, d_groups, d_group_tok_ids, nullptr, inter_scratch, nullptr,
+            inter_dim, latent_dim, clamp_scale, 1.0f / clamp_scale);
+        k_mxfp4_tile_grouped<1><<<dim3((latent_dim + 63) / 64, n_groups), 256, 0, stream>>>(
+            inter_scratch, d_groups, d_group_tok_ids, d_group_weights, nullptr, latent_accum,
+            latent_dim, inter_dim, clamp_scale, 1.0f / clamp_scale);
+        return;
+    }
     if (use_tc && (latent_dim & 31) == 0 && (inter_dim & 31) == 0) {
         dim3 g1((inter_dim + 31) / 32, n_groups);
         k_mxfp4_w1_tc_grouped<<<g1, 64, 0, stream>>>(

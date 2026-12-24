@@ -450,6 +450,80 @@ static bool test_grouped_gpu_vs_cpu_mxfp4() {
     return cos_v > 0.999999;
 }
 
+// I-006: the tiled fp32 grouped kernel (use_tile, groups of up to 64 tokens) against the AVX2 CPU reference: 70 tokens of one
+// expert as groups of 64 + 6 (a full and a partly filled tile), token ids not in slot order, per-token weights.
+static bool test_tile_grouped_gpu_vs_cpu_mxfp4() {
+    std::mt19937 rng(31415);
+    const int T = 70, L = 768, I = 4096;
+    std::vector<uint8_t> w1p(I * (L/2)), w1s(I * (L/32)), w2p(L * (I/2)), w2s(L * (I/32));
+    for (auto& b : w1p) b = (uint8_t)(rng() & 0xFF);
+    for (auto& b : w1s) b = (uint8_t)(122 + (rng() % 5));
+    for (auto& b : w2p) b = (uint8_t)(rng() & 0xFF);
+    for (auto& b : w2s) b = (uint8_t)(122 + (rng() % 5));
+    std::normal_distribution<float> nd(0.0f, 0.25f);
+    std::vector<float> lat_f32(T * L);
+    std::vector<__nv_bfloat16> lat_bf16(T * L);
+    for (int i = 0; i < T * L; ++i) { lat_bf16[i] = __float2bfloat16(nd(rng)); lat_f32[i] = __bfloat162float(lat_bf16[i]); }
+    std::vector<int32_t> tok_ids(T);
+    std::vector<float> wts(T);
+    for (int t = 0; t < T; ++t) { tok_ids[t] = (t * 37) % T; wts[t] = 0.3f + 0.01f * (float)t; }   // 37 is coprime with 70
+
+    CpuMxfp4Pool pool(4);
+    std::vector<CpuExpertGroup> cgs;
+    for (int t0 = 0; t0 < T; t0 += 8) {
+        CpuExpertGroup cg;
+        cg.fmt = ExpertFmt::MXFP4;
+        cg.w1_packed = w1p.data(); cg.w1_scale = w1s.data();
+        cg.w2_packed = w2p.data(); cg.w2_scale = w2s.data();
+        cg.count = std::min(8, T - t0);
+        for (int j = 0; j < cg.count; ++j) { cg.token_idx[j] = tok_ids[t0 + j]; cg.weight[j] = wts[t0 + j]; }
+        cgs.push_back(cg);
+    }
+    std::vector<float> cpu_out(T * L, 0.0f);
+    pool.run_groups(cgs.data(), (int)cgs.size(), lat_f32.data(), cpu_out.data(), T, L, I, 16.0f);
+
+    uint8_t *dw1p, *dw1s, *dw2p, *dw2s;
+    __nv_bfloat16 *dlat, *dinter;
+    int32_t *dtoks;
+    float *dwts, *daccum;
+    GpuExpertGroup *dgrp;
+    cudaMalloc(&dw1p, w1p.size()); cudaMalloc(&dw1s, w1s.size());
+    cudaMalloc(&dw2p, w2p.size()); cudaMalloc(&dw2s, w2s.size());
+    cudaMalloc(&dlat, T * L * 2); cudaMalloc(&dinter, T * I * 2);
+    cudaMalloc(&dtoks, T * 4); cudaMalloc(&dwts, T * 4); cudaMalloc(&daccum, T * L * 4);
+    cudaMalloc(&dgrp, 2 * sizeof(GpuExpertGroup));
+    cudaMemcpy(dw1p, w1p.data(), w1p.size(), cudaMemcpyHostToDevice);
+    cudaMemcpy(dw1s, w1s.data(), w1s.size(), cudaMemcpyHostToDevice);
+    cudaMemcpy(dw2p, w2p.data(), w2p.size(), cudaMemcpyHostToDevice);
+    cudaMemcpy(dw2s, w2s.data(), w2s.size(), cudaMemcpyHostToDevice);
+    cudaMemcpy(dlat, lat_bf16.data(), T * L * 2, cudaMemcpyHostToDevice);
+    cudaMemcpy(dtoks, tok_ids.data(), T * 4, cudaMemcpyHostToDevice);
+    cudaMemcpy(dwts, wts.data(), T * 4, cudaMemcpyHostToDevice);
+    cudaMemset(daccum, 0, T * L * 4);
+    const GpuExpertGroup hgrp[2] = {{dw1p, dw1s, dw2p, dw2s, 0, 64}, {dw1p, dw1s, dw2p, dw2s, 64, T - 64}};
+    cudaMemcpy(dgrp, hgrp, sizeof(hgrp), cudaMemcpyHostToDevice);
+
+    nc_mxfp4_experts_gpu_grouped(dlat, dgrp, 2, dtoks, dwts, dinter, daccum, L, I, 16.0f, 0, false, true);
+    const cudaError_t err = cudaDeviceSynchronize();
+    std::vector<float> gpu_out(T * L);
+    cudaMemcpy(gpu_out.data(), daccum, T * L * 4, cudaMemcpyDeviceToHost);
+    double dot = 0, na = 0, nb = 0, max_d = 0, max_ref = 0;
+    for (int i = 0; i < T * L; ++i) {
+        dot += (double)cpu_out[i] * gpu_out[i];
+        na  += (double)cpu_out[i] * cpu_out[i];
+        nb  += (double)gpu_out[i] * gpu_out[i];
+        max_d = std::max(max_d, (double)std::abs(cpu_out[i] - gpu_out[i]));
+        max_ref = std::max(max_ref, (double)std::abs(cpu_out[i]));
+    }
+    const double cos_v = dot / (std::sqrt(na * nb) + 1e-12);
+    const bool ok = err == cudaSuccess && cos_v > 0.999999 && max_d <= 1e-3 * max_ref;
+    std::printf("[%s] Tiled grouped GPU MXFP4 (I-006, 64 + 6 tokens) vs CPU: cos=%.7f max_abs=%.6f (max |ref| %.4f)%s\n",
+                ok ? "PASS" : "FAIL", cos_v, max_d, max_ref, err == cudaSuccess ? "" : " CUDA error");
+    cudaFree(dw1p); cudaFree(dw1s); cudaFree(dw2p); cudaFree(dw2s);
+    cudaFree(dlat); cudaFree(dinter); cudaFree(dtoks); cudaFree(dwts); cudaFree(daccum); cudaFree(dgrp);
+    return ok;
+}
+
 static bool test_sk_gpu_vs_cpu_parity() {
     // Verify native CUDA fwht64 + Q8_1_G64 + STRATA_DP4A S4_K/S3_K/S2_K against Strata CPU sk_codecs.cpp!
     std::mt19937 rng(7777);
@@ -3022,6 +3096,7 @@ int main() {
     ok &= test_f32_to_bf16_cpu();
     ok &= test_mxfp4_cpu_gpu_parity();
     ok &= test_grouped_gpu_vs_cpu_mxfp4();
+    ok &= test_tile_grouped_gpu_vs_cpu_mxfp4();
     ok &= test_gdp_recurrence_parity();
     ok &= test_gdp_warp_fast_paths();
     ok &= test_gdp_wy_prefill_parity();
