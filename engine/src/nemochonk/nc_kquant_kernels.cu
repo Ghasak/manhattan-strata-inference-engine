@@ -4,7 +4,9 @@
 #include "strata/kernels/dp4a.hpp"
 
 #include <algorithm>
+#include <cstdint>
 #include <cstdio>
+#include <cstdlib>
 #include <type_traits>
 
 namespace strata::nemochonk {
@@ -1373,6 +1375,378 @@ k_kquant_moe_w2_grouped(const uint8_t* __restrict__ inter_act_img,
     }
 }
 
+// ============================================================================
+// 3b. P100 (sm_60) Q8_0 decode / verify GEMV (M = 1..4), exact FP32 math (lead patch 0008, 2026-12-24)
+//     sm_60 has no __dp4a: the DP4A path above runs 4 emulated vmad per 4 bytes and quantizes the activation to int8.
+//     These kernels widen each int8 weight exactly to fp32 (byte -> mantissa of 2^23, one PRMT + one FADD) and use the bf16
+//     activation as-is, so they are both faster on P100 and exact (fp32 accumulate, no activation quantization).
+//     Micro-bench on CT104 (P100-16 / P100-12): x1.03..1.31 vs the DP4A kernel, max rel error 1e-7 (DP4A path 5e-3).
+// ============================================================================
+__device__ __forceinline__ float q8p_w(uint32_t wx, int c) {   // wx = 4 quants ^ 0x80808080, c = byte 0..3 -> exact float(q)
+    return __uint_as_float(__byte_perm(wx, 0x4B000000u, 0x7650u + (uint32_t)c)) - 8388736.0f;
+}
+__device__ __forceinline__ uint4 q8p_ld_cs_u4(const uint4* src) {
+#if !defined(STRATA_USE_HIP) && defined(__CUDA_ARCH__)
+    uint4 z;
+    asm("ld.global.cs.v4.u32 {%0,%1,%2,%3},[%4];" : "=r"(z.x), "=r"(z.y), "=r"(z.z), "=r"(z.w) : "l"(src));
+    return z;
+#else
+    return __ldg(src);
+#endif
+}
+// Stage x[0..K) (bf16) as fp32 in smem, permuted so lane l of a 16-block (512-weight) iteration reads its 4 float4 with no
+// bank conflict: natural float4 n = 128*it + 4*l + k  ->  slot 128*it + 32*k + l.
+__device__ __forceinline__ void q8p_stage_x_f32(const __nv_bfloat16* __restrict__ X, int K, float4* xs) {
+    const int n4 = K >> 2;
+    for (int n = threadIdx.x; n < n4; n += blockDim.x) {
+        const uint2 v = __ldg(reinterpret_cast<const uint2*>(X) + n);
+        float4 f;
+        f.x = __uint_as_float(v.x << 16); f.y = __uint_as_float(v.x & 0xFFFF0000u);
+        f.z = __uint_as_float(v.y << 16); f.w = __uint_as_float(v.y & 0xFFFF0000u);
+        xs[(n & ~127) | ((n & 3) << 5) | ((n & 127) >> 2)] = f;
+    }
+}
+template <typename OutT>
+__device__ __forceinline__ void q8p_store(OutT* C, int64_t i, float v) {
+    if constexpr (sizeof(OutT) == 4) C[i] = v;
+    else C[i] = kq_f32_to_bf16(v);
+}
+__host__ __device__ __forceinline__ size_t q8p_kpad(int K) { return (size_t)((((K >> 5) + 15) >> 4) << 9); }   // K padded to whole 512-weight iterations
+
+// M = 1, direct 2-byte-aligned loads (5 aligned u32 + funnel shift per lane and row); best for K >= 4096.
+template <int R, int WPB, typename OutT>
+__global__ void __launch_bounds__(WPB * 32) k_q8p_m1_direct(const uint8_t* __restrict__ W, const __nv_bfloat16* __restrict__ X,
+                                                            OutT* __restrict__ C, int N, int K) {
+    extern __shared__ __align__(16) uint8_t q8p_smem[];
+    float4* xs = reinterpret_cast<float4*>(q8p_smem);
+    q8p_stage_x_f32(X, K, xs);
+    __syncthreads();
+    const int nb = K >> 5, n_it = (nb + 15) >> 4;
+    const int warp_id = threadIdx.x >> 5, lane = threadIdx.x & 31;
+    const int row0 = (blockIdx.x * WPB + warp_id) * R;
+    if (row0 >= N) return;
+    const size_t rb = (size_t)nb * 34u;
+    const uint8_t* wr[R];
+    #pragma unroll
+    for (int r = 0; r < R; ++r) wr[r] = W + (size_t)((row0 + r < N) ? (row0 + r) : (N - 1)) * rb;
+    float acc[R];
+    #pragma unroll
+    for (int r = 0; r < R; ++r) acc[r] = 0.0f;
+    const int bl = lane >> 1, hf = lane & 1;
+    #pragma unroll 1
+    for (int it = 0; it < n_it; ++it) {
+        const int b = (it << 4) + bl;
+        if (b >= nb) break;
+        uint32_t q[R][4];
+        float dw[R];
+        #pragma unroll
+        for (int r = 0; r < R; ++r) {
+            const uint8_t* p = wr[r] + (size_t)34 * b;
+            dw[r] = ld_f16_f32(p);
+            const uint8_t* qp = p + 2 + 16 * hf;   // 2- or 4-byte aligned
+            const uint32_t* a = reinterpret_cast<const uint32_t*>(reinterpret_cast<uintptr_t>(qp) & ~(uintptr_t)3);
+            const uint32_t sh = (uint32_t)(reinterpret_cast<uintptr_t>(qp) & 3u) * 8u;
+            const uint32_t a0 = __ldg(a), a1 = __ldg(a + 1), a2 = __ldg(a + 2), a3 = __ldg(a + 3), a4 = __ldg(a + 4);
+            q[r][0] = __funnelshift_r(a0, a1, sh) ^ 0x80808080u;
+            q[r][1] = __funnelshift_r(a1, a2, sh) ^ 0x80808080u;
+            q[r][2] = __funnelshift_r(a2, a3, sh) ^ 0x80808080u;
+            q[r][3] = __funnelshift_r(a3, a4, sh) ^ 0x80808080u;
+        }
+        float xv[16];
+        #pragma unroll
+        for (int k = 0; k < 4; ++k) {
+            const float4 f = xs[(it << 7) + (k << 5) + lane];
+            xv[4 * k] = f.x; xv[4 * k + 1] = f.y; xv[4 * k + 2] = f.z; xv[4 * k + 3] = f.w;
+        }
+        #pragma unroll
+        for (int r = 0; r < R; ++r) {
+            float s = 0.0f;
+            #pragma unroll
+            for (int i = 0; i < 4; ++i)
+                #pragma unroll
+                for (int c = 0; c < 4; ++c) s = fmaf(q8p_w(q[r][i], c), xv[4 * i + c], s);
+            acc[r] = fmaf(s, dw[r], acc[r]);
+        }
+    }
+    #pragma unroll
+    for (int r = 0; r < R; ++r) acc[r] = kq_warp_sum(acc[r]);
+    if (lane == 0) {
+        #pragma unroll
+        for (int r = 0; r < R; ++r) if (row0 + r < N) q8p_store(C, row0 + r, acc[r]);
+    }
+}
+
+// Coalesced weight stream: per warp iteration 16 Q8_0 blocks per row (544 B = 34 uint4, row starts 16-B aligned) are loaded with
+// full 16-B loads into a per-warp smem ring (double buffer, 36-uint4 slots so the 5-word read of the last lane stays inside its
+// slot); the next iteration's loads are in flight while the current one is decoded. One __syncwarp per iteration.
+template <int R>
+struct Q8pRing {
+    const uint4* wr[R];
+    uint4 pre[R][2];
+    __device__ __forceinline__ void gload(int it, int nb, int lane) {
+        const int nblk = min(16, nb - (it << 4));
+        const int nu4 = (nblk * 34 + 15) >> 4;
+        #pragma unroll
+        for (int r = 0; r < R; ++r) {
+            const uint4* src = wr[r] + (size_t)it * 34;
+            pre[r][0] = (lane < nu4) ? q8p_ld_cs_u4(src + lane) : make_uint4(0, 0, 0, 0);
+            pre[r][1] = (lane + 32 < nu4) ? q8p_ld_cs_u4(src + 32 + lane) : make_uint4(0, 0, 0, 0);
+        }
+    }
+    __device__ __forceinline__ void put(uint4* buf, int lane) const {
+        #pragma unroll
+        for (int r = 0; r < R; ++r) {
+            buf[r * 36 + lane] = pre[r][0];
+            if (lane < 2) buf[r * 36 + 32 + lane] = pre[r][1];
+        }
+    }
+};
+// Lane (bl, hf) of the iteration: scale d and the 16 quants (bytes 2+16*hf .. of block bl) of row slot `rowb`, ^0x80 per byte.
+__device__ __forceinline__ float q8p_ring_block(const uint8_t* rowb, int bl, int hf, uint32_t (&q)[4]) {
+    const int off = 34 * bl;
+    const float d = __half2float(__ushort_as_half(*reinterpret_cast<const uint16_t*>(rowb + off)));
+    const int qo = off + 2 + 16 * hf;
+    const uint32_t* a = reinterpret_cast<const uint32_t*>(rowb + (qo & ~3));
+    const uint32_t sh = (uint32_t)(qo & 3) * 8u;
+    const uint32_t a0 = a[0], a1 = a[1], a2 = a[2], a3 = a[3], a4 = a[4];
+    q[0] = __funnelshift_r(a0, a1, sh) ^ 0x80808080u;
+    q[1] = __funnelshift_r(a1, a2, sh) ^ 0x80808080u;
+    q[2] = __funnelshift_r(a2, a3, sh) ^ 0x80808080u;
+    q[3] = __funnelshift_r(a3, a4, sh) ^ 0x80808080u;
+    return d;
+}
+
+// M = 1 with the coalesced ring; x fp32 in smem. Best for K <= 3072 (and the N < 1024 matrices).
+template <int R, int WPB, typename OutT>
+__global__ void __launch_bounds__(WPB * 32) k_q8p_m1_ring(const uint8_t* __restrict__ W, const __nv_bfloat16* __restrict__ X,
+                                                          OutT* __restrict__ C, int N, int K) {
+    extern __shared__ __align__(16) uint8_t q8p_smem[];
+    const int nb = K >> 5, n_it = (nb + 15) >> 4;
+    float4* xs = reinterpret_cast<float4*>(q8p_smem);
+    uint4* wring = reinterpret_cast<uint4*>(q8p_smem + q8p_kpad(K) * 4u);   // [WPB][2][R][36]
+    q8p_stage_x_f32(X, K, xs);
+    __syncthreads();
+    const int warp_id = threadIdx.x >> 5, lane = threadIdx.x & 31;
+    const int row0 = (blockIdx.x * WPB + warp_id) * R;
+    if (row0 >= N) return;
+    const size_t rb = (size_t)nb * 34u;
+    Q8pRing<R> ring;
+    #pragma unroll
+    for (int r = 0; r < R; ++r) ring.wr[r] = reinterpret_cast<const uint4*>(W + (size_t)((row0 + r < N) ? (row0 + r) : (N - 1)) * rb);
+    uint4* myring = wring + (size_t)warp_id * 2 * R * 36;
+    float acc[R];
+    #pragma unroll
+    for (int r = 0; r < R; ++r) acc[r] = 0.0f;
+    const int bl = lane >> 1, hf = lane & 1;
+    ring.gload(0, nb, lane);
+    #pragma unroll 1
+    for (int it = 0; it < n_it; ++it) {
+        uint4* buf = myring + (size_t)(it & 1) * R * 36;
+        ring.put(buf, lane);
+        __syncwarp();
+        if (it + 1 < n_it) ring.gload(it + 1, nb, lane);
+        if ((it << 4) + bl < nb) {
+            float xv[16];
+            #pragma unroll
+            for (int k = 0; k < 4; ++k) {
+                const float4 f = xs[(it << 7) + (k << 5) + lane];
+                xv[4 * k] = f.x; xv[4 * k + 1] = f.y; xv[4 * k + 2] = f.z; xv[4 * k + 3] = f.w;
+            }
+            #pragma unroll
+            for (int r = 0; r < R; ++r) {
+                uint32_t q[4];
+                const float dw = q8p_ring_block(reinterpret_cast<const uint8_t*>(buf + r * 36), bl, hf, q);
+                float s = 0.0f;
+                #pragma unroll
+                for (int i = 0; i < 4; ++i)
+                    #pragma unroll
+                    for (int c = 0; c < 4; ++c) s = fmaf(q8p_w(q[i], c), xv[4 * i + c], s);
+                acc[r] = fmaf(s, dw, acc[r]);
+            }
+        }
+    }
+    #pragma unroll
+    for (int r = 0; r < R; ++r) acc[r] = kq_warp_sum(acc[r]);
+    if (lane == 0) {
+        #pragma unroll
+        for (int r = 0; r < R; ++r) if (row0 + r < N) q8p_store(C, row0 + r, acc[r]);
+    }
+}
+
+// M = 2..NC (MTP verify) with the coalesced ring: each lane decodes its 16 weights ONCE into fp32 registers and reuses them for
+// every token; x (bf16) read with __ldg (L1-resident across rows).
+template <int NC, int R, int WPB, typename OutT>
+__global__ void __launch_bounds__(WPB * 32) k_q8p_mn_ring(const uint8_t* __restrict__ W, const __nv_bfloat16* __restrict__ X,
+                                                          OutT* __restrict__ C, int M, int N, int K) {
+    extern __shared__ __align__(16) uint8_t q8p_smem[];
+    const int nb = K >> 5, n_it = (nb + 15) >> 4;
+    const int warp_id = threadIdx.x >> 5, lane = threadIdx.x & 31;
+    const int row0 = (blockIdx.x * WPB + warp_id) * R;
+    if (row0 >= N) return;   // no block-wide barrier in this kernel
+    const size_t rb = (size_t)nb * 34u;
+    Q8pRing<R> ring;
+    #pragma unroll
+    for (int r = 0; r < R; ++r) ring.wr[r] = reinterpret_cast<const uint4*>(W + (size_t)((row0 + r < N) ? (row0 + r) : (N - 1)) * rb);
+    uint4* myring = reinterpret_cast<uint4*>(q8p_smem) + (size_t)warp_id * 2 * R * 36;
+    float acc[R][NC];
+    #pragma unroll
+    for (int r = 0; r < R; ++r)
+        #pragma unroll
+        for (int j = 0; j < NC; ++j) acc[r][j] = 0.0f;
+    const int bl = lane >> 1, hf = lane & 1;
+    ring.gload(0, nb, lane);
+    #pragma unroll 1
+    for (int it = 0; it < n_it; ++it) {
+        uint4* buf = myring + (size_t)(it & 1) * R * 36;
+        ring.put(buf, lane);
+        __syncwarp();
+        if (it + 1 < n_it) ring.gload(it + 1, nb, lane);
+        const int b = (it << 4) + bl;
+        if (b < nb) {
+            float wf[R][16];
+            float dw[R];
+            #pragma unroll
+            for (int r = 0; r < R; ++r) {
+                uint32_t q[4];
+                dw[r] = q8p_ring_block(reinterpret_cast<const uint8_t*>(buf + r * 36), bl, hf, q);
+                #pragma unroll
+                for (int i = 0; i < 4; ++i)
+                    #pragma unroll
+                    for (int c = 0; c < 4; ++c) wf[r][4 * i + c] = q8p_w(q[i], c);
+            }
+            #pragma unroll
+            for (int j = 0; j < NC; ++j) {
+                if (j < M) {
+                    const uint4* xg = reinterpret_cast<const uint4*>(X + (size_t)j * K + 32 * b + 16 * hf);
+                    const uint4 u0 = __ldg(xg), u1 = __ldg(xg + 1);
+                    const uint32_t uu[8] = {u0.x, u0.y, u0.z, u0.w, u1.x, u1.y, u1.z, u1.w};
+                    #pragma unroll
+                    for (int r = 0; r < R; ++r) {
+                        float s = 0.0f;
+                        #pragma unroll
+                        for (int e = 0; e < 8; ++e) {
+                            s = fmaf(wf[r][2 * e], __uint_as_float(uu[e] << 16), s);
+                            s = fmaf(wf[r][2 * e + 1], __uint_as_float(uu[e] & 0xFFFF0000u), s);
+                        }
+                        acc[r][j] = fmaf(s, dw[r], acc[r][j]);
+                    }
+                }
+            }
+        }
+    }
+    #pragma unroll
+    for (int r = 0; r < R; ++r)
+        #pragma unroll
+        for (int j = 0; j < NC; ++j) if (j < M) acc[r][j] = kq_warp_sum(acc[r][j]);
+    if (lane == 0) {
+        #pragma unroll
+        for (int r = 0; r < R; ++r) {
+            if (row0 + r < N) {
+                #pragma unroll
+                for (int j = 0; j < NC; ++j) if (j < M) q8p_store(C, (int64_t)j * N + row0 + r, acc[r][j]);
+            }
+        }
+    }
+}
+
+// Host dispatch: true when a P100 kernel ran. Only sm_60 cards, Q8_0, M <= 4, aligned operands, K % 256 == 0, and the shapes where
+// the micro-bench won on both P100-16 and P100-12; everything else keeps the DP4A kernel. STRATA_NC_P100_Q8=0 turns it off.
+template <typename OutT>
+bool q8p_try(const uint8_t* W, const __nv_bfloat16* X, OutT* C, int M, int N, int K, cudaStream_t stream) {
+    static const bool enabled = [] {
+        const char* e = std::getenv("STRATA_NC_P100_Q8");
+        return !(e != nullptr && e[0] == '0');
+    }();
+    if (!enabled || W == nullptr || X == nullptr || M < 1 || M > 4 || (K & 255) != 0 || N <= 0) return false;
+    if ((reinterpret_cast<uintptr_t>(W) & 15u) != 0 || (reinterpret_cast<uintptr_t>(X) & 15u) != 0) return false;
+    int dev = 0;
+    cudaGetDevice(&dev);
+    if (!nc_use_fp32_prefill(dev)) return false;   // sm < 70 only (the V100's native __dp4a path is faster there)
+    const size_t ring = (size_t)8 * 2 * 2 * 36 * 16;   // k_q8p_m1_ring<2, 8>: [8 warps][2 buffers][2 rows][36 uint4]
+    if (M == 1) {
+        if (N < 1024) {
+            const size_t sm = q8p_kpad(K) * 4u + (size_t)8 * 2 * 1 * 36 * 16;
+            if (sm > 48u * 1024u) return false;
+            k_q8p_m1_ring<1, 8, OutT><<<(N + 7) / 8, 256, sm, stream>>>(W, X, C, N, K);
+            return true;
+        }
+        if (K >= 4096) {
+            const size_t sm = q8p_kpad(K) * 4u;
+            if (sm > 48u * 1024u) return false;
+            k_q8p_m1_direct<2, 8, OutT><<<(N + 15) / 16, 256, sm, stream>>>(W, X, C, N, K);
+            return true;
+        }
+        if (K < 1536) return false;
+        const size_t sm = q8p_kpad(K) * 4u + ring;
+        if (sm > 48u * 1024u) return false;
+        k_q8p_m1_ring<2, 8, OutT><<<(N + 15) / 16, 256, sm, stream>>>(W, X, C, N, K);
+        return true;
+    }
+    if (K > 3072 || (size_t)N * (size_t)K < (size_t)9 * 1024 * 1024) return false;
+    const size_t sm = (size_t)4 * 2 * 4 * 36 * 16;
+    k_q8p_mn_ring<4, 4, 4, OutT><<<(N + 15) / 16, 128, sm, stream>>>(W, X, C, M, N, K);
+    return true;
+}
+
+// F32-weight GEMV for M <= 6 with SPLIT warps per row (one block per row; the router [512 x 3072] has only 512 rows, so the
+// 1-warp-per-row kernel leaves most V100 SMs idle). Partial sums are combined in a fixed order (deterministic).
+// V100: 18.6 -> 10.9 us per router (micro-bench); P100 shows no gain, so it is used on sm >= 70 only. Lead patch 0008.
+template <int SPLIT, typename OutT>
+__global__ void __launch_bounds__(SPLIT * 32)
+k_f32_gemv_split(const __nv_bfloat16* __restrict__ A, const float* __restrict__ W, OutT* __restrict__ C, int M, int N, int K) {
+    __shared__ float part[SPLIT][6];
+    const int warp_id = threadIdx.x >> 5;
+    const int lane    = threadIdx.x & 31;
+    const int row     = blockIdx.x;
+    const int K4 = K >> 2;
+    const float4* wr = reinterpret_cast<const float4*>(W + (int64_t)row * K);
+    float acc[6] = {0, 0, 0, 0, 0, 0};
+    for (int i = warp_id * 32 + lane; i < K4; i += SPLIT * 32) {
+        const float4 wv = __ldg(wr + i);
+        #pragma unroll
+        for (int m = 0; m < 6; ++m) {
+            if (m < M) {
+                const uint2 av = __ldg(reinterpret_cast<const uint2*>(A + (int64_t)m * K) + i);
+                float s = acc[m];
+                s = fmaf(__uint_as_float(av.x << 16), wv.x, s);
+                s = fmaf(__uint_as_float(av.x & 0xFFFF0000u), wv.y, s);
+                s = fmaf(__uint_as_float(av.y << 16), wv.z, s);
+                s = fmaf(__uint_as_float(av.y & 0xFFFF0000u), wv.w, s);
+                acc[m] = s;
+            }
+        }
+    }
+    #pragma unroll
+    for (int m = 0; m < 6; ++m) {
+        if (m < M) {
+            const float s = kq_warp_sum(acc[m]);
+            if (lane == 0) part[warp_id][m] = s;
+        }
+    }
+    __syncthreads();
+    if (threadIdx.x < M) {
+        float s = 0.0f;
+        #pragma unroll
+        for (int w = 0; w < SPLIT; ++w) s += part[w][threadIdx.x];
+        if constexpr (sizeof(OutT) == 4) C[(int64_t)threadIdx.x * N + row] = s;
+        else C[(int64_t)threadIdx.x * N + row] = kq_f32_to_bf16(s);
+    }
+}
+template <typename OutT>
+bool f32_split_try(const __nv_bfloat16* A, const float* W, OutT* C, int M, int N, int K, cudaStream_t stream) {
+    static const bool enabled = [] {
+        const char* e = std::getenv("STRATA_NC_F32_SPLIT");
+        return !(e != nullptr && e[0] == '0');
+    }();
+    if (!enabled || M < 1 || M > 6 || (K & 3) != 0 || K < 1024 || N > 4096) return false;
+    if ((reinterpret_cast<uintptr_t>(A) & 7u) != 0 || (reinterpret_cast<uintptr_t>(W) & 15u) != 0) return false;
+    int dev = 0;
+    cudaGetDevice(&dev);
+    if (nc_use_fp32_prefill(dev)) return false;   // sm < 70: no gain measured
+    k_f32_gemv_split<8, OutT><<<N, 256, 0, stream>>>(A, W, C, M, N, K);
+    return true;
+}
+
 template <NcQuantType QT, typename OutT>
 void launch_kquant_gemv_t(const uint8_t* W, const uint8_t* act_img, OutT* C,
                           int M, int N, int K, cudaStream_t stream) {
@@ -1488,6 +1862,7 @@ void nc_kquant_linear(cublasHandle_t handle,
     if (W.qtype == NcQuantType::F32) {
         const size_t need_f32 = (size_t)2 * (size_t)M * ((size_t)K + (size_t)N);
         if (M <= 6 || deq_scratch == nullptr || (scratch_elems > 0 && scratch_elems < need_f32)) {
+            if (M <= 6 && f32_split_try<__nv_bfloat16>(A, reinterpret_cast<const float*>(W.raw), C, M, N, K, stream)) return;
             for (int m = 0; m < M; m += 6) {
                 int mc = (M - m < 6) ? (M - m) : 6;
                 k_f32_gemv_vec<__nv_bfloat16><<<(N + 3) / 4, 128, 0, stream>>>(
@@ -1508,6 +1883,8 @@ void nc_kquant_linear(cublasHandle_t handle,
     }
 
     if (M <= 6) {
+        // P100: exact FP32 Q8_0 decode / verify GEMV on the bf16 activation (no int8 activation image needed).
+        if (W.qtype == NcQuantType::Q8_0 && q8p_try<__nv_bfloat16>(W.raw, A, C, M, N, K, stream)) return;
         const uint8_t* img = A_act_img;
         if (img == nullptr) {
             nc_quant_bf16_to_act_img(A, act_scratch, M, K, stream);
@@ -1615,6 +1992,7 @@ void nc_kquant_linear_f32(cublasHandle_t handle,
     if (W.qtype == NcQuantType::F32) {
         const size_t need_f32 = (size_t)2 * (size_t)M * (size_t)K;
         if (M <= 6 || deq_scratch == nullptr || (scratch_elems > 0 && scratch_elems < need_f32)) {
+            if (M <= 6 && f32_split_try<float>(A, reinterpret_cast<const float*>(W.raw), C, M, N, K, stream)) return;
             for (int m = 0; m < M; m += 6) {
                 int mc = (M - m < 6) ? (M - m) : 6;
                 k_f32_gemv_vec<float><<<(N + 3) / 4, 128, 0, stream>>>(
@@ -1633,6 +2011,8 @@ void nc_kquant_linear_f32(cublasHandle_t handle,
     }
 
     if (M <= 6) {
+        // P100: exact FP32 Q8_0 decode / verify GEMV on the bf16 activation (no int8 activation image needed).
+        if (W.qtype == NcQuantType::Q8_0 && q8p_try<float>(W.raw, A, C, M, N, K, stream)) return;
         const uint8_t* img = A_act_img;
         if (img == nullptr) {
             nc_quant_bf16_to_act_img(A, act_scratch, M, K, stream);

@@ -4030,6 +4030,160 @@ void nc_moe_build_groups_dev(const int32_t* expert_ids, const float* router_wts,
                                                  w1_packed, w1_scale, w2_packed, n_tasks, K, groups, tok_idx, gwt);
 }
 
+// ---- Lead patch 0008: v2 batched MXFP4 decode kernels (T <= 6, one task per token x top-k slot) ----
+// 8 weights (one u32 of nibbles) against 8 fp32 activations: the same 2*|E2M1| bf16 table, products and summation order as
+// dot8_mxfp4_2x_bf16x8, only the activations arrive as fp32 (no per-use bf16 widening).
+__device__ __forceinline__ float dot8_mxfp4_2x_f32x8(uint32_t packed, const float* x) {
+#if !defined(STRATA_USE_HIP) && defined(__CUDA_ARCH__)
+    float s = 0.0f;
+    #pragma unroll
+    for (int j = 0; j < 2; ++j) {
+        const uint32_t n = packed >> (16 * j);
+        const uint32_t k = n & 0x7777u;
+        const uint32_t lo = nc_prmt_u32(0x40008000u, 0x4000c080u, k);
+        uint32_t hi = nc_prmt_u32(0x40403f00u, 0x41414040u, k);
+        const uint32_t sign = nc_prmt_u32(0x80808080u, 0x80808080u, n);
+        hi |= (sign << 1) & 0x80808080u;
+        #pragma unroll
+        for (int u = 0; u < 2; ++u) {
+            const uint32_t p = __byte_perm(lo, hi, u ? 0x7362u : 0x5140u);
+            s = fmaf(__uint_as_float(p << 16), x[4 * j + 2 * u], s);
+            s = fmaf(__uint_as_float(p & 0xffff0000u), x[4 * j + 2 * u + 1], s);
+        }
+    }
+    return s;
+#else
+    float s = d_e2m1_2x_reg(packed) * x[0];
+    #pragma unroll
+    for (int i = 1; i < 8; ++i) s = fmaf(d_e2m1_2x_reg(packed >> (4 * i)), x[i], s);
+    return s;
+#endif
+}
+
+// W1 v2: the v1 grid / mapping (16 rows x 8 lanes per block); the block's token latent is staged once in smem as fp32, permuted
+// so the 8 lanes of a row read distinct banks (natural float4 n = 8*blk + j with blk = 8*i + l  ->  slot 64*i + 8*j + l); a
+// lane's NBL weight words and scales are all loaded before the math. Needs latent_dim == NBL * 256.
+template <int NBL>
+__global__ void __launch_bounds__(128, 4) k_mxfp4_w1_act_batched_v2(
+    const __nv_bfloat16* __restrict__ latent_in,
+    const uint8_t* const* __restrict__ w1_ptrs,
+    const uint8_t* const* __restrict__ s1_ptrs,
+    const int32_t* __restrict__ tok_idx,
+    __nv_bfloat16* __restrict__ inter_out,
+    int inter_dim, int latent_dim, float clamp_scale, float inv_clamp) {
+    __shared__ __align__(16) float4 xs[NBL * 64];
+    const int task_i   = blockIdx.y;
+    const int sub_wid  = threadIdx.x >> 3;
+    const int sub_lane = threadIdx.x & 7;
+    const int tok = tok_idx[task_i];
+    {
+        const uint2* xg = reinterpret_cast<const uint2*>(latent_in + (int64_t)tok * latent_dim);
+        for (int n = threadIdx.x; n < (latent_dim >> 2); n += 128) {
+            const uint2 v = __ldg(xg + n);
+            float4 f;
+            f.x = __uint_as_float(v.x << 16); f.y = __uint_as_float(v.x & 0xFFFF0000u);
+            f.z = __uint_as_float(v.y << 16); f.w = __uint_as_float(v.y & 0xFFFF0000u);
+            xs[(n & ~63) | ((n & 7) << 3) | ((n & 63) >> 3)] = f;
+        }
+    }
+    __syncthreads();
+    const int row = blockIdx.x * 16 + sub_wid;
+    if (row >= inter_dim) return;
+    const int n_blocks = latent_dim >> 5;
+    const uint4* wp = reinterpret_cast<const uint4*>(w1_ptrs[task_i] + (int64_t)row * (latent_dim >> 1));
+    const uint8_t* sp = s1_ptrs[task_i] + (int64_t)row * n_blocks;
+    uint4 wv[NBL];
+    float sc[NBL];
+    #pragma unroll
+    for (int i = 0; i < NBL; ++i) {
+        const int blk = sub_lane + 8 * i;
+        wv[i] = nc_ld_cs_u4(wp + blk);
+        sc[i] = 0.5f * d_e8m0_to_f32(__ldg(sp + blk));
+    }
+    float acc = 0.0f;
+    #pragma unroll
+    for (int i = 0; i < NBL; ++i) {
+        const uint32_t w[4] = {wv[i].x, wv[i].y, wv[i].z, wv[i].w};
+        float b = 0.0f;
+        #pragma unroll
+        for (int j = 0; j < 4; ++j) {
+            const float4 f0 = xs[64 * i + 8 * (2 * j) + sub_lane];
+            const float4 f1 = xs[64 * i + 8 * (2 * j + 1) + sub_lane];
+            const float x[8] = {f0.x, f0.y, f0.z, f0.w, f1.x, f1.y, f1.z, f1.w};
+            b += dot8_mxfp4_2x_f32x8(w[j], x);
+        }
+        acc += b * sc[i];
+    }
+    acc += __shfl_xor_sync(0xFFFFFFFFu, acc, 4);
+    acc += __shfl_xor_sync(0xFFFFFFFFu, acc, 2);
+    acc += __shfl_xor_sync(0xFFFFFFFFu, acc, 1);
+    if (sub_lane == 0) {
+        inter_out[(int64_t)task_i * inter_dim + row] =
+            nc_f32_to_bf16_dev(d_clamped_relu2(acc, clamp_scale, inv_clamp));
+    }
+}
+
+// W2 v2: R rows per warp share the lane's activation chunk; the R weight words of an iteration are loaded before the math.
+// Needs inter_dim == NBL * 1024 (32 lanes x 32 weights per iteration).
+template <int R, int NBL>
+__global__ void __launch_bounds__(128) k_mxfp4_w2_accum_batched_v2(
+    const __nv_bfloat16* __restrict__ inter_in,
+    const uint8_t* const* __restrict__ w2_ptrs,
+    const uint8_t* const* __restrict__ s2_ptrs,
+    const int32_t* __restrict__ tok_idx,
+    const float* __restrict__ weights,
+    float* __restrict__ latent_accum,
+    int latent_dim, int inter_dim) {
+    const int task_i = blockIdx.y;
+    const int wid    = threadIdx.x >> 5;
+    const int lane   = threadIdx.x & 31;
+    const int row0   = (blockIdx.x * 4 + wid) * R;
+    if (row0 >= latent_dim) return;
+    const int n_blocks = inter_dim >> 5;
+    const uint8_t* w2b = w2_ptrs[task_i];
+    const uint8_t* s2b = s2_ptrs[task_i];
+    const uint4* xp = reinterpret_cast<const uint4*>(inter_in + (int64_t)task_i * inter_dim);
+    float acc[R];
+    #pragma unroll
+    for (int r = 0; r < R; ++r) acc[r] = 0.0f;
+    #pragma unroll
+    for (int i = 0; i < NBL; ++i) {
+        const int blk = lane + 32 * i;
+        uint4 wv[R];
+        float sc[R];
+        #pragma unroll
+        for (int r = 0; r < R; ++r) {
+            const int row = (row0 + r < latent_dim) ? (row0 + r) : (latent_dim - 1);
+            wv[r] = nc_ld_cs_u4(reinterpret_cast<const uint4*>(w2b + (int64_t)row * (inter_dim >> 1)) + blk);
+            sc[r] = 0.5f * d_e8m0_to_f32(__ldg(s2b + (int64_t)row * n_blocks + blk));
+        }
+        float x[32];
+        #pragma unroll
+        for (int q = 0; q < 4; ++q) {
+            const uint4 u = __ldg(xp + (blk << 2) + q);
+            const uint32_t uu[4] = {u.x, u.y, u.z, u.w};
+            #pragma unroll
+            for (int e = 0; e < 4; ++e) {
+                x[8 * q + 2 * e]     = __uint_as_float(uu[e] << 16);
+                x[8 * q + 2 * e + 1] = __uint_as_float(uu[e] & 0xFFFF0000u);
+            }
+        }
+        #pragma unroll
+        for (int r = 0; r < R; ++r) {
+            const float b = dot8_mxfp4_2x_f32x8(wv[r].x, x) + dot8_mxfp4_2x_f32x8(wv[r].y, x + 8)
+                          + dot8_mxfp4_2x_f32x8(wv[r].z, x + 16) + dot8_mxfp4_2x_f32x8(wv[r].w, x + 24);
+            acc[r] += b * sc[r];
+        }
+    }
+    #pragma unroll
+    for (int r = 0; r < R; ++r) {
+        const float s = warp_reduce_sum(acc[r]);
+        if (lane == 0 && row0 + r < latent_dim) {
+            atomicAdd(&latent_accum[(int64_t)tok_idx[task_i] * latent_dim + row0 + r], s * weights[task_i]);
+        }
+    }
+}
+
 void nc_mxfp4_experts_gpu_batched(
     const __nv_bfloat16* latent_in,
     const uint8_t* const* d_w1_ptrs, const uint8_t* const* d_s1_ptrs,
@@ -4039,15 +4193,37 @@ void nc_mxfp4_experts_gpu_batched(
     int n_tasks, int latent_dim, int inter_dim, float clamp_scale,
     cudaStream_t stream) {
     if (n_tasks <= 0) return;
+    // Lead patch 0008: the v2 kernels (fp32 activations in smem for W1, 2 rows per warp for W2, all of a lane's loads issued
+    // before the math) for this model's shape (latent 768, inter 4096). W1 output is bit-identical to the v1 kernel and W2 keeps
+    // the per-lane summation order; P100 x1.22, V100 x1.05 (micro-bench). STRATA_NC_MXFP4_V2=0 keeps the v1 kernels.
+    static const bool v2_on = [] {
+        const char* e = std::getenv("STRATA_NC_MXFP4_V2");
+        return !(e != nullptr && e[0] == '0');
+    }();
+    const bool w1_v2 = v2_on && latent_dim == 3 * 256;
+    const bool w2_v2 = v2_on && inter_dim == 4 * 1024;
     dim3 g1((inter_dim + 15) / 16, n_tasks);
-    k_mxfp4_w1_act_batched<<<g1, 128, 0, stream>>>(
-        latent_in, d_w1_ptrs, d_s1_ptrs, d_tok_idx, inter_scratch,
-        inter_dim, latent_dim, clamp_scale, 1.0f / clamp_scale);
+    if (w1_v2) {
+        k_mxfp4_w1_act_batched_v2<3><<<g1, 128, 0, stream>>>(
+            latent_in, d_w1_ptrs, d_s1_ptrs, d_tok_idx, inter_scratch,
+            inter_dim, latent_dim, clamp_scale, 1.0f / clamp_scale);
+    } else {
+        k_mxfp4_w1_act_batched<<<g1, 128, 0, stream>>>(
+            latent_in, d_w1_ptrs, d_s1_ptrs, d_tok_idx, inter_scratch,
+            inter_dim, latent_dim, clamp_scale, 1.0f / clamp_scale);
+    }
 
-    dim3 g2((latent_dim + 3) / 4, n_tasks);
-    k_mxfp4_w2_accum_batched<<<g2, 128, 0, stream>>>(
-        inter_scratch, d_w2_ptrs, d_s2_ptrs, d_tok_idx, d_weights, latent_accum,
-        latent_dim, inter_dim);
+    if (w2_v2) {
+        dim3 g2((latent_dim + 7) / 8, n_tasks);
+        k_mxfp4_w2_accum_batched_v2<2, 4><<<g2, 128, 0, stream>>>(
+            inter_scratch, d_w2_ptrs, d_s2_ptrs, d_tok_idx, d_weights, latent_accum,
+            latent_dim, inter_dim);
+    } else {
+        dim3 g2((latent_dim + 3) / 4, n_tasks);
+        k_mxfp4_w2_accum_batched<<<g2, 128, 0, stream>>>(
+            inter_scratch, d_w2_ptrs, d_s2_ptrs, d_tok_idx, d_weights, latent_accum,
+            latent_dim, inter_dim);
+    }
 }
 
 // Grouped Prefill W1: decodes each 8-weight word ONCE into 8 regs, multiplies across cnt<=8 tokens (low regs, 0 spills, 0B smem!)
