@@ -525,7 +525,7 @@ static bool test_tile_grouped_gpu_vs_cpu_mxfp4() {
 }
 
 // I-020: W2 in column layout + relu^2 zero skip against the row-layout GPU kernels (already checked against the CPU): two
-// experts, relu^2 zeros as they come (~half here). (a) decode batched: 10 tasks of token 0 (nsplit 32 + reduce); (b) verify-like groups of
+// experts, relu^2 zeros as they come (~half here). (a) batched: 30 tasks of 3 tokens (MTP verify as tasks; 32 splits); (b) verify-like groups of
 // 1 / 2 / 3 / 8 tokens plus an empty slot (MT = 2 passes); (c) the tiled path (64 + 6 tokens, MODE 2 loader); (d) small
 // scratch -> the grouped call falls back to the MODE 2 tiles. Same weights and products; only the fp32 sum order differs.
 static bool test_w2t_column_layout_parity() {
@@ -556,7 +556,7 @@ static bool test_w2t_column_layout_parity() {
     cudaMalloc(&dlat, lat.size() * 2); cudaMalloc(&dinter, (size_t)TMAX * I * 2);
     cudaMalloc(&dacc, (size_t)TMAX * L * 4); cudaMalloc(&dpart, (size_t)NC_W2T_PART_ROWS * L * 4);
     cudaMalloc(&dwts, TMAX * 4); cudaMalloc(&dtok, TMAX * 4); cudaMalloc(&dgrp, 16 * sizeof(GpuExpertGroup));
-    cudaMalloc(&dptr, 4 * TMAX * sizeof(void*));
+    cudaMalloc(&dptr, 4 * TMAX * sizeof(void*));   // >= 120 pointers
     cudaMemcpy(drow, row.data(), row.size(), cudaMemcpyHostToDevice);
     cudaMemcpy(dcol, col.data(), col.size(), cudaMemcpyHostToDevice);
     cudaMemcpy(dlat, lat.data(), lat.size() * 2, cudaMemcpyHostToDevice);
@@ -582,28 +582,28 @@ static bool test_w2t_column_layout_parity() {
         return out;
     };
     bool ok = true;
-    // (a) batched decode: 10 tasks of token 0, experts 0,1,0,1,...
+    // (a) batched: 30 tasks of tokens 0, 1, 2 (MTP verify T = 3 as one task per pick), experts 0,1,0,1,...
     {
-        std::vector<int32_t> tok(10, 0);
-        cudaMemcpy(dtok, tok.data(), 40, cudaMemcpyHostToDevice);
+        std::vector<int32_t> tok(30);
+        for (int t = 0; t < 30; ++t) tok[t] = t / 10;
+        cudaMemcpy(dtok, tok.data(), 120, cudaMemcpyHostToDevice);
         auto launch = [&](const uint8_t* base) {
-            std::vector<const uint8_t*> p(40);
-            for (int t = 0; t < 10; ++t) {
+            std::vector<const uint8_t*> p(120);
+            for (int t = 0; t < 30; ++t) {
                 const uint8_t* b = base + (size_t)(t & 1) * eb;
-                p[t] = b; p[10 + t] = b + q1; p[20 + t] = b + q1 + s1; p[30 + t] = b + q1 + s1 + q2;
+                p[t] = b; p[30 + t] = b + q1; p[60 + t] = b + q1 + s1; p[90 + t] = b + q1 + s1 + q2;
             }
-            cudaMemcpy(dptr, p.data(), 40 * sizeof(void*), cudaMemcpyHostToDevice);
+            cudaMemcpy(dptr, p.data(), 120 * sizeof(void*), cudaMemcpyHostToDevice);
             const bool w = base == dcol;
-            nc_mxfp4_experts_gpu_batched(dlat, dptr, dptr + 10, dptr + 20, dptr + 30, dtok, dwts, dinter, dacc,
-                                         10, L, I, 16.0f, 0, w, dpart, NC_W2T_PART_ROWS);
+            nc_mxfp4_experts_gpu_batched(dlat, dptr, dptr + 30, dptr + 60, dptr + 90, dtok, dwts, dinter, dacc,
+                                         30, L, I, 16.0f, 0, w, dpart, NC_W2T_PART_ROWS);
         };
-        auto a = run(1, false, launch), b = run(1, true, launch);
-        // sparsity of the W1 output actually seen by the W2 kernels
-        std::vector<uint16_t> h((size_t)10 * I);
+        auto a = run(3, false, launch), b = run(3, true, launch);
+        std::vector<uint16_t> h((size_t)30 * I);
         cudaMemcpy(h.data(), dinter, h.size() * 2, cudaMemcpyDeviceToHost);
         size_t z = 0; for (auto v : h) z += (v & 0x7FFF) == 0;
         std::printf("       W1 relu^2 zeros in the test: %.1f %%\n", 100.0 * (double)z / (double)h.size());
-        ok &= cmp("batched 10 tasks", a, b);
+        ok &= cmp("batched 30 tasks / 3 tokens", a, b);
     }
     // (b) groups 1 / 2 / 3 / 8 tokens + an empty slot, T = 6 tokens, 14 slots
     {

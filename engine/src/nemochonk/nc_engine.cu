@@ -2667,7 +2667,7 @@ struct NcEngine::Impl {
         }
         cudaMemsetAsync(g.d_latent_accum, 0, (size_t)T * L * sizeof(float), g.stream);
         if (fast_dev) {
-            if (T == 1 || m.is_kquant) {
+            if (T == 1 || m.is_kquant || nc_verify_batched()) {
                 // one task per (token, top-k slot); the expert slot comes from the device slot map.
                 nc_moe_build_tasks_dev(d_tids, m.d_expert_to_slot, m.d_expert_pool, E,
                                        m.eb.total(), m.eb.w1_packed, m.eb.w1_scale, m.eb.w2_packed,
@@ -3183,7 +3183,9 @@ struct NcEngine::Impl {
                     g.d_moe_inter, g.d_moe_lat_q8, g.d_moe_inter_q8, g.d_latent_accum,
                     T * cfg.num_experts_per_tok, L, I, cfg.clamp_scale, g.stream,
                     (T <= 6) ? g.d_moe_lat_q8 : nullptr);
-            } else if (T == 1) {
+            } else if (T == 1 || nc_verify_batched()) {
+                // verify (T > 1) too: one task per (token, pick) through the batched kernels (I-020 round: per task they are
+                // faster than the 8-token grouped kernels on P100 / V100; an expert two draft tokens share is read twice)
                 nc_mxfp4_experts_gpu_batched(g.d_latent_in, g.d_fast_w1, g.d_fast_s1, g.d_fast_w2, g.d_fast_s2,
                     g.d_fast_tok, g.d_topk_wts, g.d_moe_inter, g.d_latent_accum,
                     T * cfg.num_experts_per_tok, L, I, cfg.clamp_scale, g.stream,
@@ -3192,7 +3194,7 @@ struct NcEngine::Impl {
                 nc_mxfp4_experts_gpu_grouped(g.d_latent_in, g.d_fast_groups, T * cfg.num_experts_per_tok,
                     g.d_fast_gtok, g.d_fast_gwt, g.d_moe_inter, g.d_latent_accum,
                     L, I, cfg.clamp_scale, g.stream, false, false,
-                    m.w2t, g.d_w2t_part, NC_W2T_PART_ROWS, T * cfg.num_experts_per_tok);
+                    m.w2t, g.d_w2t_part, NC_W2T_PART_ROWS, 8 * T * cfg.num_experts_per_tok);   // group slot i: tok slots i*8 ..
             }
             uint8_t* lat_q8 = (T <= 6 && nc_qtype_is_kquant(m.up_proj.qtype)) ? g.d_act_q8 : nullptr;
             nc_rmsnorm_f32_to_bf16(g.d_latent_accum, m.latent_norm, g.d_latent_normed, T, L, cfg.norm_eps, g.stream, lat_q8);

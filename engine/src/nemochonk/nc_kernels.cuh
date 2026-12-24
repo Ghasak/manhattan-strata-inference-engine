@@ -345,6 +345,9 @@ void nc_mxfp4_experts_gpu_grouped(
 // weights and products as the row layout; only the fp32 summation order differs. The engine sets it per MoE layer only when
 // all routed experts of the layer live in that card's VRAM (no host, peer, cold or CPU copy reads W2). STRATA_NC_W2T=0 = off.
 bool nc_w2t_enabled();
+// --decode-fast MTP verify (T > 1, MXFP4): one task per (token, pick) through the batched kernels instead of the 8-token
+// grouped packet (P100 bench, 30 distinct picks: 319 vs 495 us row layout). STRATA_NC_VERIFY_BATCHED=0 = grouped (old).
+bool nc_verify_batched();
 // Transposes one expert's W2 (row layout q: L x I/2 bytes, s: L x I/32) into the column layout above, in place.
 void nc_mxfp4_w2_to_colmajor(uint8_t* q, uint8_t* s, int latent_dim, int inter_dim);
 // Floats of [L] rows the W2 column kernels need as scratch per card (nsplit x task slots); 0 = cannot run.

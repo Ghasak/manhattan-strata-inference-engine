@@ -5180,6 +5180,14 @@ bool nc_w2t_enabled() {
     return on;
 }
 
+bool nc_verify_batched() {
+    static const bool on = [] {
+        const char* e = std::getenv("STRATA_NC_VERIFY_BATCHED");
+        return !(e != nullptr && e[0] == '0');
+    }();
+    return on;
+}
+
 void nc_mxfp4_w2_to_colmajor(uint8_t* q, uint8_t* s, int L, int I) {
     const int qb = I / 2, nb = I / 32, hl = L / 2;
     std::vector<uint8_t> tq((size_t)I * (size_t)hl), ts((size_t)nb * (size_t)L);
