@@ -950,6 +950,205 @@ struct NcEngine::Impl {
         }
     }
 
+    // ---- Host-RAM conversation parking (--conversation-cache-mib) ----
+    // Port of ncx's conversation cache (ncx/ncx_serve.inc): the live conversation's positional DSA KV (k, v, indexer k),
+    // its GDP recurrent state (held in the prefix checkpoints), the MTP KV ring, the token maps and saved_last_h are
+    // copied to pinned host RAM, so another chat can take the GPUs and a later prompt sharing the prefix restores them
+    // over PCIe instead of re-prefilling. Each block's state lives on its own GPU (blocks[b].gpu_slot) and is copied per GPU.
+    struct NcPinBuf {
+        uint8_t* p = nullptr;
+        size_t n = 0;
+        NcPinBuf() = default;
+        NcPinBuf(const NcPinBuf&) = delete;
+        NcPinBuf& operator=(const NcPinBuf&) = delete;
+        ~NcPinBuf() { if (p) cudaFreeHost(p); }
+        bool alloc(size_t bytes) {
+            if (p) { cudaFreeHost(p); p = nullptr; n = 0; }
+            if (bytes == 0) return true;
+            if (cudaMallocHost((void**)&p, bytes) != cudaSuccess) { p = nullptr; cudaGetLastError(); return false; }
+            n = bytes;
+            return true;
+        }
+    };
+    struct ParkedConv {
+        std::vector<int> toks;                 // active_tokens_ of the parked conversation (size == saved_len)
+        std::vector<int> kv_tokens;            // prefix_kv.kv_tokens at save
+        std::vector<int> mtp_kv_tokens;        // prefix_kv.mtp_kv_tokens at save
+        std::vector<PrefixCheckpoint> ckpts;   // valid checkpoints incl. the end state (GDP + saved_last_h live here)
+        NcPinBuf dsa_kv;                       // per dsa_idx: kc [len*kv_row], vc [len*kv_row], ikc [len*dsa_head_dim*2]
+        NcPinBuf mtp_kv;                       // MtpWeights.cache rows [0, mtp_pos): kc, vc [mtp_pos*kv_row], ikc [mtp_pos*dsa_head_dim*2]
+        int saved_len = 0;
+        int mtp_pos = 0;
+        uint64_t used = 0;
+        size_t total_bytes() const {
+            size_t b = dsa_kv.n + mtp_kv.n + (toks.size() + kv_tokens.size() + mtp_kv_tokens.size()) * sizeof(int);
+            for (const auto& c : ckpts) {
+                b += (c.tokens.size() + c.mtp_tokens.size()) * sizeof(int) + c.saved_last_h.size() * 2;
+                for (const auto& g : c.gdp) b += g.q_conv.size() + g.k_conv.size() + g.v_conv.size() + g.ssm.size();
+            }
+            return b;
+        }
+    };
+    std::vector<std::unique_ptr<ParkedConv>> parked;
+    size_t parked_bytes = 0;
+    uint64_t park_clock = 0;
+    uint64_t park_evictions = 0;
+
+    // Snapshot the live conversation into pinned host RAM. Skipped when off, shorter than conv_min_tokens, not
+    // resumable (save_prefix_checkpoint fails: image -1 tokens, KV map mismatch) or larger than the budget; oldest-first
+    // eviction over the LRU clock. `protect` is never dropped as superseded and never evicted.
+    void park_live(NcEngine& e, const ParkedConv* protect) {
+        if (e.opts_.conv_cache_mib <= 0 || e.opts_.conv_cache_slots <= 0) return;
+        const int min_tok = std::max(16, e.opts_.conv_min_tokens);
+        const size_t budget = (size_t)e.opts_.conv_cache_mib * 1048576ull;
+        const int len = e.cur_pos_;
+        if (len <= 0 || len < min_tok || (int)e.active_tokens_.size() != len) return;
+        if (!e.save_prefix_checkpoint()) return;   // adds/refreshes the end checkpoint at cur_pos_
+        for (auto& pp : parked) {
+            if (pp->saved_len == len && std::equal(pp->toks.begin(), pp->toks.end(), e.active_tokens_.begin())) {
+                pp->used = ++park_clock;
+                return;
+            }
+        }
+        const auto tp0 = std::chrono::steady_clock::now();
+        std::unique_ptr<ParkedConv> p(new ParkedConv());
+        p->toks = e.active_tokens_;
+        p->saved_len = len;
+        p->kv_tokens = prefix_kv.kv_tokens;
+        p->mtp_kv_tokens = prefix_kv.mtp_kv_tokens;
+        p->mtp_pos = (mtp.loaded && mtp.pos > 0) ? mtp.pos : 0;
+        bool has_end = false;
+        for (const auto& c : checkpoints) {
+            if (c.pos <= 0 || c.pos > len || (int)c.tokens.size() != c.pos) continue;
+            if (!std::equal(c.tokens.begin(), c.tokens.end(), e.active_tokens_.begin())) continue;
+            if (!prefix_kv.checkpoint_valid(c, mtp.loaded)) continue;
+            if (c.mtp_pos > p->mtp_pos) continue;
+            p->ckpts.push_back(c);
+            if (c.pos == len) has_end = true;
+        }
+        if (!has_end) return;
+        const size_t kv_row = nc_kv_row_bytes(e.cfg_.head_dim, e.opts_.kv_type);
+        const size_t idx_row = (size_t)e.cfg_.dsa_head_dim * 2;
+        const size_t layer_b = (size_t)len * (2 * kv_row + idx_row);
+        const size_t dsa_bytes = (size_t)e.cfg_.num_dsa_layers * layer_b;
+        const size_t mtp_bytes = p->mtp_pos > 0 ? (size_t)p->mtp_pos * (2 * kv_row + idx_row) : 0;
+        if (p->total_bytes() + dsa_bytes + mtp_bytes > budget) {
+            std::fprintf(stderr, "[ncx] conv-cache: %d tokens need %.1f MiB > budget %d MiB, not parked\n",
+                         len, (p->total_bytes() + dsa_bytes + mtp_bytes) / 1048576.0, e.opts_.conv_cache_mib);
+            return;
+        }
+        for (size_t i = 0; i < parked.size();) {   // drop superseded snapshots: strict token prefixes of the live one
+            const auto& pt = parked[i]->toks;
+            const bool prefix = pt.size() < (size_t)len && std::equal(pt.begin(), pt.end(), e.active_tokens_.begin());
+            if (parked[i].get() != protect && prefix) {
+                parked_bytes -= parked[i]->total_bytes();
+                parked.erase(parked.begin() + (long)i);
+            } else ++i;
+        }
+        if (!p->dsa_kv.alloc(dsa_bytes)) return;
+        for (int b = 0; b < (int)blocks.size(); ++b) {
+            const auto& bw = blocks[(size_t)b];
+            if (bw.spec.mixer != MixerKind::DSA_MQA) continue;
+            auto& g = gpus[(size_t)bw.gpu_slot];
+            cudaSetDevice(g.dev_id);
+            const auto& dc = dsa_caches[(size_t)bw.spec.dsa_idx];
+            uint8_t* dst = p->dsa_kv.p + (size_t)bw.spec.dsa_idx * layer_b;
+            const size_t kc_b = (size_t)len * kv_row;
+            cudaMemcpyAsync(dst, dc.k_cache, kc_b, cudaMemcpyDeviceToHost, g.stream);
+            cudaMemcpyAsync(dst + kc_b, dc.v_cache, kc_b, cudaMemcpyDeviceToHost, g.stream);
+            cudaMemcpyAsync(dst + 2 * kc_b, dc.idx_k_cache, (size_t)len * idx_row, cudaMemcpyDeviceToHost, g.stream);
+        }
+        if (p->mtp_pos > 0) {
+            if (!p->mtp_kv.alloc((size_t)p->mtp_pos * (2 * kv_row + idx_row))) {
+                for (auto& gp : gpus) { cudaSetDevice(gp.dev_id); cudaStreamSynchronize(gp.stream); }
+                return;   // sync before the pinned DSA buffer is freed under the copies in flight
+            }
+            auto& g = gpus[(size_t)mtp.gpu_slot];
+            cudaSetDevice(g.dev_id);
+            const size_t kc_b = (size_t)p->mtp_pos * kv_row;
+            cudaMemcpyAsync(p->mtp_kv.p, mtp.cache.k_cache, kc_b, cudaMemcpyDeviceToHost, g.stream);
+            cudaMemcpyAsync(p->mtp_kv.p + kc_b, mtp.cache.v_cache, kc_b, cudaMemcpyDeviceToHost, g.stream);
+            cudaMemcpyAsync(p->mtp_kv.p + 2 * kc_b, mtp.cache.idx_k_cache, (size_t)p->mtp_pos * idx_row,
+                            cudaMemcpyDeviceToHost, g.stream);
+        }
+        for (auto& gp : gpus) { cudaSetDevice(gp.dev_id); cudaStreamSynchronize(gp.stream); }
+        const size_t need = p->total_bytes();
+        const int slots = e.opts_.conv_cache_slots;
+        while ((int)parked.size() >= slots || parked_bytes + need > budget) {
+            size_t victim = parked.size();
+            for (size_t i = 0; i < parked.size(); ++i) {
+                if (parked[i].get() == protect) continue;
+                if (victim == parked.size() || parked[i]->used < parked[victim]->used) victim = i;
+            }
+            if (victim == parked.size()) return;
+            parked_bytes -= parked[victim]->total_bytes();
+            parked.erase(parked.begin() + (long)victim);
+            ++park_evictions;
+        }
+        p->used = ++park_clock;
+        const size_t pb = p->total_bytes();
+        const size_t n_ck = p->ckpts.size();
+        parked_bytes += pb;
+        parked.push_back(std::move(p));
+        const double ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - tp0).count();
+        std::fprintf(stderr, "[ncx] conv-cache: parked %d tokens (%zu ckpts, %.1f MiB) in %.1f ms; slots=%zu/%d used=%.1f/%d MiB evictions=%llu\n",
+                     len, n_ck, pb / 1048576.0, ms, parked.size(), slots, parked_bytes / 1048576.0,
+                     e.opts_.conv_cache_mib, (unsigned long long)park_evictions);
+    }
+
+    // Put a parked conversation back on the GPUs at checkpoint `ck`: the DSA KV rows [0, ck.pos) go back to each
+    // block's GPU, the MTP KV rows [0, ck.mtp_pos) to the MTP GPU, then the token maps and the checkpoint ring are
+    // installed. The caller restores GDP state + saved_last_h from `ck` and sets cur_pos_. `h2d_bytes`: bytes copied.
+    bool restore_parked(NcEngine& e, const ParkedConv& p, const PrefixCheckpoint& ck, size_t& h2d_bytes, std::string& err) {
+        const int pc = ck.pos;
+        h2d_bytes = 0;
+        if (!ensure_kv_mapped(pc, e.cfg_, e.opts_, e.stats_, err)) return false;
+        const size_t kv_row = nc_kv_row_bytes(e.cfg_.head_dim, e.opts_.kv_type);
+        const size_t idx_row = (size_t)e.cfg_.dsa_head_dim * 2;
+        const size_t saved_layer_b = (size_t)p.saved_len * (2 * kv_row + idx_row);
+        const size_t saved_kc_b = (size_t)p.saved_len * kv_row;   // the parked buffer's v / idx_k segments start at the saved stride
+        const size_t kc_b = (size_t)pc * kv_row;
+        const size_t ik_b = (size_t)pc * idx_row;
+        for (int b = 0; b < (int)blocks.size(); ++b) {
+            const auto& bw = blocks[(size_t)b];
+            if (bw.spec.mixer != MixerKind::DSA_MQA) continue;
+            auto& g = gpus[(size_t)bw.gpu_slot];
+            cudaSetDevice(g.dev_id);
+            auto& dc = dsa_caches[(size_t)bw.spec.dsa_idx];
+            const uint8_t* src = p.dsa_kv.p + (size_t)bw.spec.dsa_idx * saved_layer_b;
+            if (cudaMemcpyAsync(dc.k_cache, src, kc_b, cudaMemcpyHostToDevice, g.stream) != cudaSuccess ||
+                cudaMemcpyAsync(dc.v_cache, src + saved_kc_b, kc_b, cudaMemcpyHostToDevice, g.stream) != cudaSuccess ||
+                cudaMemcpyAsync(dc.idx_k_cache, src + 2 * saved_kc_b, ik_b, cudaMemcpyHostToDevice, g.stream) != cudaSuccess) {
+                err = std::string("parked conversation restore: ") + cudaGetErrorString(cudaGetLastError());
+                return false;
+            }
+            h2d_bytes += 2 * kc_b + ik_b;
+        }
+        if (mtp.loaded && ck.mtp_pos > 0 && p.mtp_kv.p != nullptr) {
+            auto& g = gpus[(size_t)mtp.gpu_slot];
+            cudaSetDevice(g.dev_id);
+            const size_t kb = (size_t)ck.mtp_pos * kv_row;
+            const size_t ib = (size_t)ck.mtp_pos * idx_row;
+            const size_t skb = (size_t)p.mtp_pos * kv_row;
+            if (cudaMemcpyAsync(mtp.cache.k_cache, p.mtp_kv.p, kb, cudaMemcpyHostToDevice, g.stream) != cudaSuccess ||
+                cudaMemcpyAsync(mtp.cache.v_cache, p.mtp_kv.p + skb, kb, cudaMemcpyHostToDevice, g.stream) != cudaSuccess ||
+                cudaMemcpyAsync(mtp.cache.idx_k_cache, p.mtp_kv.p + 2 * skb, ib, cudaMemcpyHostToDevice, g.stream) != cudaSuccess) {
+                err = std::string("parked conversation restore (MTP): ") + cudaGetErrorString(cudaGetLastError());
+                return false;
+            }
+            h2d_bytes += 2 * kb + ib;
+        }
+        for (auto& g : gpus) { cudaSetDevice(g.dev_id); cudaStreamSynchronize(g.stream); }
+        prefix_kv.kv_tokens.assign(p.kv_tokens.begin(), p.kv_tokens.begin() + std::min<size_t>((size_t)pc, p.kv_tokens.size()));
+        const size_t mtp_rows = mtp.loaded ? std::min<size_t>((size_t)ck.mtp_pos, p.mtp_kv_tokens.size()) : 0;
+        prefix_kv.mtp_kv_tokens.assign(p.mtp_kv_tokens.begin(), p.mtp_kv_tokens.begin() + mtp_rows);
+        checkpoints.clear();
+        for (const auto& c : p.ckpts) {
+            if (c.pos <= pc && prefix_kv.checkpoint_valid(c, mtp.loaded)) checkpoints.push_back(c);
+        }
+        return true;
+    }
+
     static constexpr size_t kMaxCheckpoints = 4;
     std::vector<PrefixCheckpoint> checkpoints;
     NcPrefixKvTracker prefix_kv;
@@ -4324,8 +4523,10 @@ int NcEngine::reuse_prefix(const int* token_ids, int prompt_len, std::string& er
         return 0;
     }
     const int max_match = prompt_len - 1; // leave >= 1 token to forward for output logits
+    const bool conv_on = opts_.conv_cache_mib > 0 && opts_.conv_cache_slots > 0;
 
     // Fast path: exact append onto active KV + GDP state (zero copy, zero rollback)
+    int live_pos = 0;
     if (cur_pos_ > 0 && cur_pos_ <= max_match &&
         (int)active_tokens_.size() == cur_pos_ &&
         (int)impl_->prefix_kv.kv_tokens.size() >= cur_pos_ &&
@@ -4339,13 +4540,71 @@ int NcEngine::reuse_prefix(const int* token_ids, int prompt_len, std::string& er
                 break;
             }
         }
-        if (match) return cur_pos_;
+        if (match) live_pos = cur_pos_;
+    }
+    if (live_pos == 0) {
+        const int best_idx = impl_->prefix_kv.find_best_checkpoint_idx(
+            token_ids, max_match, impl_->mtp.loaded, impl_->checkpoints);
+        if (best_idx >= 0) live_pos = impl_->checkpoints[(size_t)best_idx].pos;
     }
 
-    // Search saved checkpoints for longest matching prefix <= max_match whose physical DSA & MTP KV is intact
-    const int best_idx = impl_->prefix_kv.find_best_checkpoint_idx(
-        token_ids, max_match, impl_->mtp.loaded, impl_->checkpoints);
-    const Impl::PrefixCheckpoint* best = (best_idx >= 0) ? &impl_->checkpoints[(size_t)best_idx] : nullptr;
+    // Host-RAM conversation cache: a parked conversation whose checkpoint matches a longer prefix than the live
+    // state wins. The live conversation is parked first, because the restore overwrites its KV and state.
+    Impl::ParkedConv* pk = nullptr;
+    const Impl::PrefixCheckpoint* pk_ck = nullptr;
+    if (conv_on) {
+        for (auto& pp : impl_->parked) {
+            for (const auto& c : pp->ckpts) {
+                const size_t pc = c.tokens.size();
+                if ((int)pc <= live_pos || (int)pc > max_match) continue;
+                if (pk_ck && (int)pc <= (int)pk_ck->tokens.size()) continue;
+                bool match = true;
+                for (size_t i = 0; i < pc; ++i) {
+                    if (c.tokens[i] != token_ids[i]) { match = false; break; }
+                }
+                if (match) { pk = pp.get(); pk_ck = &c; }
+            }
+        }
+    }
+    bool from_parked = false;
+    if (pk && pk_ck) {
+        impl_->park_live(*this, pk);
+        const auto tr0 = std::chrono::steady_clock::now();
+        size_t h2d = 0;
+        if (!impl_->restore_parked(*this, *pk, *pk_ck, h2d, err)) return -1;
+        pk->used = ++impl_->park_clock;
+        const double tr_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - tr0).count();
+        std::fprintf(stderr, "[ncx] conv-cache: restored %d tokens (%.1f MiB H2D) in %.1f ms\n",
+                     pk_ck->pos, h2d / 1048576.0, tr_ms);
+        from_parked = true;
+    } else if (live_pos == cur_pos_ && live_pos > 0) {
+        return live_pos;   // fast path
+    } else if (conv_on) {
+        // A live checkpoint restore or a reset will overwrite the live tail: park the live conversation first when
+        // the part of it the incoming prompt does not keep is at least conv_min_tokens long.
+        const int min_tok = std::max(16, opts_.conv_min_tokens);
+        if (cur_pos_ >= min_tok) {
+            bool park = (live_pos == 0);
+            if (!park && cur_pos_ > live_pos) {
+                int l = 0;
+                const int n = std::min(cur_pos_, prompt_len);
+                while (l < n && active_tokens_[(size_t)l] == token_ids[l]) ++l;
+                park = (cur_pos_ - l >= min_tok);
+            }
+            if (park) impl_->park_live(*this, nullptr);
+        }
+    }
+
+    // Longest matching live checkpoint <= max_match whose physical DSA & MTP KV is intact (re-searched after
+    // park_live, which may add or evict a live checkpoint).
+    const Impl::PrefixCheckpoint* best = nullptr;
+    if (from_parked) {
+        best = pk_ck;
+    } else {
+        const int best_idx = impl_->prefix_kv.find_best_checkpoint_idx(
+            token_ids, max_match, impl_->mtp.loaded, impl_->checkpoints);
+        best = (best_idx >= 0) ? &impl_->checkpoints[(size_t)best_idx] : nullptr;
+    }
 
     if (!best) {
         reset_state();

@@ -46,6 +46,9 @@ struct NcEngineOpts {
     int lookup_max_t = 5;               // --lookup-max-t N: max suffix-lookup draft tokens (1..5)
     bool elastic = false;               // --elastic: CUDA VMM dynamic KV <-> experts borrowing
     int kv_init_tokens = 4096;          // --kv-init: initial mapped KV tokens when elastic=true
+    int conv_cache_mib = 0;             // --conversation-cache-mib N: host-RAM conversation parking budget in MiB (0 = off)
+    int conv_cache_slots = 12;          // --conversation-cache-slots N: max parked conversations (12 = ncx default)
+    int conv_min_tokens = 1024;         // --conversation-cache-min-tokens N: park only conversations with >= N tokens
     NcKvType kv_type = NcKvType::BF16;  // --kv: DSA K/V cache format (bf16 | q8_0 | q4_0)
     std::string mmproj_path;            // --mmproj PATH: optional GGUF Pixtral vision projector
     std::string dump_taps_dir;          // optional directory to dump FP32 layer taps for parity checks
@@ -288,6 +291,7 @@ public:
 
     // Reuse the longest matching KV+GDP prefix for `token_ids[0..prompt_len)` (always leaving >= 1
     // token to evaluate for logits). Restores GDP state from a checkpoint if needed, or resets to 0.
+    // With --conversation-cache-mib a parked conversation that matches a longer prefix is restored instead.
     // Returns the number of reused prefix tokens P in [0, max(0, prompt_len - 1)].
     int reuse_prefix(const int* token_ids, int prompt_len, std::string& err);
 

@@ -125,6 +125,9 @@ void print_usage() {
         "  --elastic 0|1          Enable CUDA VMM elastic KV <-> experts VRAM borrowing (default: 0)\n"
         "  --kv-init N            Initial mapped KV tokens when --elastic 1 (default: 4096)\n"
         "  --kv bf16|q8_0|q4_0    DSA K/V cache quantization format (default: bf16)\n"
+        "  --conversation-cache-mib N     Host-RAM conversation parking budget in MiB (default: 0 = off)\n"
+        "  --conversation-cache-slots N   Max parked conversations (default: 12)\n"
+        "  --conversation-cache-min-tokens N  Park only conversations with >= N tokens (default: 1024)\n"
         "  --promote N            Dynamic LRU expert promotion threshold in decode (default: 3, 0 = off)\n"
         "  --expert-profile P     Hot-expert preload profile: auto | off | PATH (default: auto)\n"
         "  --overlap 0|1          Shortcut MoE CPU/GPU overlap (default: 1)\n"
@@ -213,12 +216,20 @@ int run_serve(NcEngine& eng, const NcEngineOpts& opts) {
     double total_expert_vram_gib = pl.peer_expert_vram_gib;
     for (double g : pl.expert_vram_gib) total_expert_vram_gib += g;
     const int expert_cache_mib = (int)std::llround(total_expert_vram_gib * 1024.0);
+    const int conv_mib = (opts.conv_cache_mib > 0 && opts.conv_cache_slots > 0) ? opts.conv_cache_mib : 0;
+    const int conv_slots = (conv_mib > 0) ? std::max(1, opts.conv_cache_slots) : 0;
+    if (conv_mib > 0) {
+        // Same wording as ncx serve (terminal/serve/server.py ConvCacheLog._ncx_line reads these lines).
+        std::fprintf(stderr, "[ncx] serve: host-RAM conversation cache ON (%d MiB, %d slots, min %d tokens)\n",
+                     conv_mib, conv_slots, std::max(16, opts.conv_min_tokens));
+    }
     std::printf("INFO engine=strata-nemochonk-serve-0 arch=nemochonk backend=cuda gpus=%d blocks=%d vocab=%d chunk=%d "
-                "vram_experts=%d/%d expert_slots=%d experts=%d expert_cache_mib=%d mtp=%d images=%d\n",
+                "vram_experts=%d/%d expert_slots=%d experts=%d expert_cache_mib=%d mtp=%d images=%d "
+                "conversation_cache_mib=%d conversation_cache_slots=%d\n",
                 pl.num_gpus, cfg.num_blocks(), cfg.vocab_size, eng.max_chunk(),
                 total_gpu_experts, pl.total_moe_experts,
                 total_gpu_experts, pl.total_moe_experts, expert_cache_mib,
-                (int)pl.mtp_loaded, (int)eng.has_mmproj());
+                (int)pl.mtp_loaded, (int)eng.has_mmproj(), conv_mib, conv_slots);
     std::printf("READY %d stop\n", eng.max_ctx());
     std::fflush(stdout);
 
@@ -811,6 +822,9 @@ int main(int argc, char** argv) {
         else if (a == "--image") image_path = nx();
         else if (a == "--lookup") opts.lookup_min_match = std::atoi(nx().c_str());
         else if (a == "--lookup-max-t") opts.lookup_max_t = std::atoi(nx().c_str());
+        else if (a == "--conversation-cache-mib") opts.conv_cache_mib = std::max(0, std::atoi(nx().c_str()));
+        else if (a == "--conversation-cache-slots") opts.conv_cache_slots = std::atoi(nx().c_str());
+        else if (a == "--conversation-cache-min-tokens") opts.conv_min_tokens = std::atoi(nx().c_str());
         else if (a == "--dump-taps") opts.dump_taps_dir = nx();
         else if (a == "--pp") pp_csv = nx();
         else if (a == "--tg") bench_tg = std::atoi(nx().c_str());
