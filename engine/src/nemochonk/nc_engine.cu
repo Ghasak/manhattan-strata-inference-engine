@@ -752,6 +752,19 @@ struct NcEngine::Impl {
         return true;
     }
     std::vector<float> h_spec_logits;      // one verify row of logits for MTP speculative sampling
+    // Lead patch 0010: GPU-side min_p candidate lists for MTP speculative sampling at temperature > 0 (no 1 MiB row copy
+    // per verify position). Device buffers on the last GPU (its allocs, freed with it); pinned host mirror freed in unload().
+    static constexpr int SPEC_CAND_CAP = 4096;
+    static constexpr int SPEC_CAND_ROWS = 8;
+    int32_t* d_spec_ids = nullptr;         // [ROWS][CAP]
+    float*   d_spec_vals = nullptr;        // [ROWS][CAP]
+    int32_t* d_spec_cnt = nullptr;         // [ROWS]
+    float*   d_spec_max = nullptr;         // [ROWS]
+    uint8_t* h_spec_pin = nullptr;         // pinned: ids [ROWS*CAP] | vals [ROWS*CAP] | counts [ROWS] | max [ROWS]
+    bool spec_gpu_cands = false;
+    bool spec_check = false;               // STRATA_NC_SPEC_CHECK=1: also build every distribution from the full row and compare
+    uint64_t spec_check_ok = 0, spec_check_bad = 0;
+    std::vector<std::pair<float, int>> h_spec_cands;
     int fp8_linear_count = 0;
     int kquant_linear_count = 0;
     int kquant_expert_count = 0;
@@ -3512,6 +3525,9 @@ void NcEngine::unload() {
     impl_->tok_emb_raw.reset();
     if (impl_->h_emb_stage) { cudaFreeHost(impl_->h_emb_stage); impl_->h_emb_stage = nullptr; }
     if (impl_->h_streams_bridge) { cudaFreeHost(impl_->h_streams_bridge); impl_->h_streams_bridge = nullptr; }
+    if (impl_->h_spec_pin) { cudaFreeHost(impl_->h_spec_pin); impl_->h_spec_pin = nullptr; }
+    impl_->d_spec_ids = nullptr; impl_->d_spec_vals = nullptr; impl_->d_spec_cnt = nullptr; impl_->d_spec_max = nullptr;
+    impl_->spec_gpu_cands = false;
     impl_->cpu_pool.reset();
     impl_->st.close();
     impl_->gguf.close();
@@ -4672,6 +4688,26 @@ bool NcEngine::load(const NcEngineOpts& opts, std::string& err) {
             impl_->decode_fast = true;
         } else if (opts.decode_fast > 0 && why) {
             std::fprintf(stderr, "[nc] --decode-fast off: %s\n", why);
+        }
+    }
+
+    // Lead patch 0010: MTP speculative-sampling candidate buffers (~256 KiB device + pinned). STRATA_NC_SPEC_GPU=0: off.
+    {
+        const char* e = std::getenv("STRATA_NC_SPEC_GPU");
+        const bool want = !(e != nullptr && e[0] == '0');
+        if (want && (impl_->mtp.loaded || opts.lookup_min_match > 0)) {
+            auto& gl = impl_->gpus.back();
+            NC_CUDA_CHECK(cudaSetDevice(gl.dev_id));
+            const size_t n = (size_t)Impl::SPEC_CAND_ROWS * (size_t)Impl::SPEC_CAND_CAP;
+            if (!(impl_->d_spec_ids  = gl.dev_alloc<int32_t>(n, err))) return false;
+            if (!(impl_->d_spec_vals = gl.dev_alloc<float>(n, err))) return false;
+            if (!(impl_->d_spec_cnt  = gl.dev_alloc<int32_t>((size_t)Impl::SPEC_CAND_ROWS, err))) return false;
+            if (!(impl_->d_spec_max  = gl.dev_alloc<float>((size_t)Impl::SPEC_CAND_ROWS, err))) return false;
+            NC_CUDA_CHECK(cudaMallocHost(&impl_->h_spec_pin, 2 * n * 4 + 2 * (size_t)Impl::SPEC_CAND_ROWS * 4));
+            impl_->h_spec_cands.reserve(4096);
+            impl_->spec_gpu_cands = true;
+            const char* c = std::getenv("STRATA_NC_SPEC_CHECK");
+            impl_->spec_check = (c != nullptr && c[0] == '1');
         }
     }
 
@@ -5933,7 +5969,55 @@ bool NcEngine::step_mtp_impl(int last_token, int depth, const NcSamplingParams* 
             if (ce != cudaSuccess) { copy_err = cudaGetErrorString(ce); return nullptr; }
             return row.data();
         };
-        accepted = nc_spec_verify_drafts(draft_ids, V, *sp, target_logits, *rng, out_tokens);
+        const bool gpu_cands = impl_->spec_gpu_cands && Vlen <= Impl::SPEC_CAND_ROWS &&
+                               sp->temp > 0.0f && sp->min_p > 0.0f && sp->min_p < 1.0f;
+        if (gpu_cands) {
+            // Lead patch 0010: the min_p filter runs on the GPU; only the survivors (+ row max) cross PCIe. The host then
+            // builds exactly the distribution nc_sampling_dist would (same cut, same id order before the sort), so the
+            // emitted tokens and the rng stream are unchanged. A row that overflows CAP or holds a NaN uses the full copy.
+            constexpr int CAP = Impl::SPEC_CAND_CAP, ROWS = Impl::SPEC_CAND_ROWS;
+            int32_t* h_ids = reinterpret_cast<int32_t*>(impl_->h_spec_pin);
+            float* h_vals  = reinterpret_cast<float*>(impl_->h_spec_pin + (size_t)ROWS * CAP * 4);
+            int32_t* h_cnt = reinterpret_cast<int32_t*>(impl_->h_spec_pin + (size_t)2 * ROWS * CAP * 4);
+            float* h_max   = reinterpret_cast<float*>(impl_->h_spec_pin + (size_t)2 * ROWS * CAP * 4 + (size_t)ROWS * 4);
+            nc_spec_candidates(gl.d_logits, V, Vlen, nc_min_p_log_offset(*sp), CAP, impl_->d_spec_ids, impl_->d_spec_vals,
+                               impl_->d_spec_cnt, impl_->d_spec_max, gl.stream);
+            NC_CUDA_CHECK(cudaMemcpyAsync(h_cnt, impl_->d_spec_cnt, (size_t)Vlen * 4, cudaMemcpyDeviceToHost, gl.stream));
+            NC_CUDA_CHECK(cudaMemcpyAsync(h_max, impl_->d_spec_max, (size_t)Vlen * 4, cudaMemcpyDeviceToHost, gl.stream));
+            NC_CUDA_CHECK(cudaMemcpyAsync(h_ids, impl_->d_spec_ids, (size_t)Vlen * CAP * 4, cudaMemcpyDeviceToHost, gl.stream));
+            NC_CUDA_CHECK(cudaMemcpyAsync(h_vals, impl_->d_spec_vals, (size_t)Vlen * CAP * 4, cudaMemcpyDeviceToHost, gl.stream));
+            NC_CUDA_CHECK(cudaStreamSynchronize(gl.stream));   // also the trunk's deferred final sync
+            auto& cands = impl_->h_spec_cands;
+            accepted = nc_spec_verify_drafts_dist(draft_ids, [&](int i, NcSamplingDist& d) -> bool {
+                const int n = h_cnt[i];
+                if (n <= 0 || n > CAP) {
+                    const float* lg = target_logits(i);
+                    if (!lg) return false;
+                    nc_sampling_dist(lg, V, *sp, d);
+                    return true;
+                }
+                cands.clear();
+                for (int k = 0; k < n; ++k) cands.push_back({h_vals[(size_t)i * CAP + k], h_ids[(size_t)i * CAP + k]});
+                std::sort(cands.begin(), cands.end(), [](const auto& a, const auto& b) { return a.second < b.second; });
+                nc_sampling_dist_from_cands(cands, h_max[i], *sp, d);
+                if (impl_->spec_check) {   // gate: the full-row host distribution must be bit-identical
+                    const float* lg = target_logits(i);
+                    if (!lg) return false;
+                    NcSamplingDist ref;
+                    nc_sampling_dist(lg, V, *sp, ref);
+                    const bool same = ref.greedy == d.greedy && ref.ids == d.ids && ref.w == d.w && ref.total == d.total;
+                    if (same) ++impl_->spec_check_ok; else ++impl_->spec_check_bad;
+                    if (!same || ((impl_->spec_check_ok + impl_->spec_check_bad) % 64) == 0) {
+                        std::fprintf(stderr, "[nc] spec-check: %llu identical, %llu different%s (row %d: %zu vs %zu candidates)\n",
+                                     (unsigned long long)impl_->spec_check_ok, (unsigned long long)impl_->spec_check_bad,
+                                     same ? "" : " MISMATCH", i, d.ids.size(), ref.ids.size());
+                    }
+                }
+                return true;
+            }, *rng, out_tokens);
+        } else {
+            accepted = nc_spec_verify_drafts(draft_ids, V, *sp, target_logits, *rng, out_tokens);
+        }
         if (accepted < 0) {
             err = "MTP speculative sampling: logits copy failed: " + copy_err;
             return false;

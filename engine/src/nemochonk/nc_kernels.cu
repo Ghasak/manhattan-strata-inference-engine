@@ -5122,6 +5122,54 @@ __global__ void k_argmax_f32_p2(const float* __restrict__ blk_val, const int32_t
     if (tid == 0) { *out_id = bi; *out_val = bv; }
 }
 
+__global__ void __launch_bounds__(1024) k_spec_candidates(const float* __restrict__ logits, int V, float min_p_log_offset,
+                                                          int cap, int32_t* __restrict__ ids, float* __restrict__ vals,
+                                                          int32_t* __restrict__ counts, float* __restrict__ maxv) {
+    const int row = blockIdx.x;
+    const float* lg = logits + (size_t)row * (size_t)V;
+    __shared__ float s_max[32];
+    __shared__ int s_nan;
+    __shared__ int s_cnt;
+    if (threadIdx.x == 0) { s_nan = 0; s_cnt = 0; }
+    float m = -INFINITY;
+    bool nan_seen = false;
+    for (int i = threadIdx.x; i < V; i += blockDim.x) {
+        const float x = lg[i];
+        if (x != x) nan_seen = true;
+        else m = fmaxf(m, x);
+    }
+    #pragma unroll
+    for (int o = 16; o > 0; o >>= 1) m = fmaxf(m, __shfl_xor_sync(0xFFFFFFFFu, m, o));
+    __syncthreads();   // s_nan / s_cnt initialised
+    if ((threadIdx.x & 31) == 0) s_max[threadIdx.x >> 5] = m;
+    if (nan_seen) atomicOr(&s_nan, 1);
+    __syncthreads();
+    float mall = s_max[0];
+    const int nw = (int)(blockDim.x >> 5);
+    for (int w = 1; w < nw; ++w) mall = fmaxf(mall, s_max[w]);
+    const float cut = mall + min_p_log_offset;   // same float ops as the host: max_l + temp * log(min_p)
+    int32_t* rid = ids + (size_t)row * (size_t)cap;
+    float* rval = vals + (size_t)row * (size_t)cap;
+    for (int i = threadIdx.x; i < V; i += blockDim.x) {
+        const float x = lg[i];
+        if (x >= cut) {
+            const int p = atomicAdd(&s_cnt, 1);
+            if (p < cap) { rid[p] = i; rval[p] = x; }
+        }
+    }
+    __syncthreads();
+    if (threadIdx.x == 0) {
+        counts[row] = (s_nan || s_cnt > cap) ? (cap + 1) : s_cnt;
+        maxv[row] = mall;
+    }
+}
+
+void nc_spec_candidates(const float* logits, int V, int n_rows, float min_p_log_offset, int cap,
+                        int32_t* d_ids, float* d_vals, int32_t* d_counts, float* d_max, cudaStream_t stream) {
+    if (n_rows <= 0) return;
+    k_spec_candidates<<<n_rows, 1024, 0, stream>>>(logits, V, min_p_log_offset, cap, d_ids, d_vals, d_counts, d_max);
+}
+
 void nc_argmax_f32(const float* logits, int V, int32_t* d_out_id, float* d_out_val, cudaStream_t stream) {
     int blocks = 32;
     k_argmax_f32_p1<<<blocks, 256, 0, stream>>>(logits, V, d_out_val + 1, d_out_id + 1);

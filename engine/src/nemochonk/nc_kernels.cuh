@@ -378,6 +378,13 @@ void nc_sk_gemv_gpu(const uint8_t* weights, int sk_bits,
 
 // Fast GPU argmax for greedy decoding
 void nc_argmax_f32(const float* logits, int V, int32_t* d_out_id, float* d_out_val, cudaStream_t stream);
+
+// MTP speculative sampling at temperature > 0 (lead patch 0010): for each of n_rows logit rows (V floats each) write the
+// row maximum and every (id, logit) with logit >= max + min_p_log_offset (the host sampler's min_p cut, nc_sampling.hpp),
+// at most `cap` per row, in any order. counts[r] = number of survivors, or cap + 1 when the row overflowed or holds a NaN
+// (the caller then falls back to copying the full row). One 1024-thread block per row.
+void nc_spec_candidates(const float* logits, int V, int n_rows, float min_p_log_offset, int cap,
+                        int32_t* d_ids, float* d_vals, int32_t* d_counts, float* d_max, cudaStream_t stream);
 void nc_sample_gumbel_f32(const float* logits, int V, float temp, float min_p, uint64_t seed,
                           int32_t* d_out_id, float* d_out_val, cudaStream_t stream);
 void nc_filter_logits_f32(const float* logits, int V, float temp, float min_p,
