@@ -2,7 +2,8 @@
 # Same-session A/B of two strata-nemochonk builds on the rig (the gate of docs/manhattan/MAINTAINING.md §4, CLI part).
 # usage: tools/manhattan/ab-nc.sh <base-build-dir> <cand-build-dir> <out-dir> [-- extra engine args for BOTH]
 #   env: RIG_ENV (default tools/manhattan/rig.env), REPS (default 3), LONG=1 (also bench a 113k prompt),
-#        CAND_ENV / BASE_ENV ("K=V K2=V2" extra environment for one side, e.g. CAND_ENV="STRATA_X=1")
+#        CAND_ENV / BASE_ENV ("K=V K2=V2" extra environment for one side, e.g. CAND_ENV="STRATA_X=1"),
+#        CAND_ARGS / BASE_ARGS (extra engine flags for one side, e.g. CAND_ARGS="--mtp-draft-vocab 32768")
 # Runs: nc_unit_test of the candidate on one P100 + one V100, a one-word chat check, greedy text twice per build, decode
 # A/B (MTP off greedy; MTP depth 2 at temperature 1.0) alternating base/cand REPS times, prefill bench (7k, 28k[, 113k]).
 # Prints a summary with medians; full logs in <out-dir>. Uses only the compute cards listed in the rig file.
@@ -26,15 +27,16 @@ PROMPT="Explain in detail, step by step, how a modern out-of-order CPU executes 
 
 "
 side_env() { [ "$1" = cand ] && echo "${CAND_ENV:-}" || echo "${BASE_ENV:-}"; }
+side_args() { [ "$1" = cand ] && echo "${CAND_ARGS:-}" || echo "${BASE_ARGS:-}"; }
 bin_of() { [ "$1" = cand ] && echo "$CB" || echo "$BB"; }
 
-echo "== ab-nc $(date -u +%FT%TZ)  base=$(basename "$BASE")  cand=$(basename "$CAND")  extra=[${EXTRA[*]}] cand_env=[${CAND_ENV:-}] base_env=[${BASE_ENV:-}]" | tee "$OUT/summary.txt"
+echo "== ab-nc $(date -u +%FT%TZ)  base=$(basename "$BASE")  cand=$(basename "$CAND")  extra=[${EXTRA[*]}] cand_env=[${CAND_ENV:-}] base_env=[${BASE_ENV:-}] cand_args=[${CAND_ARGS:-}] base_args=[${BASE_ARGS:-}]" | tee "$OUT/summary.txt"
 for d in $NC_UNIT_CARDS; do
   CUDA_VISIBLE_DEVICES=$d timeout 900 "$CAND/bin/nc_unit_test" > "$OUT/unit_idx$d.txt" 2>&1
   echo "unit idx$d rc=$? $(tail -1 "$OUT/unit_idx$d.txt")" | tee -a "$OUT/summary.txt"
 done
 export CUDA_VISIBLE_DEVICES=$NC_VISIBLE
-env $(side_env cand) timeout 600 "$CB" "${COMMON[@]}" "${MTP[@]}" --chat "What is the capital of France? Answer in one word." \
+env $(side_env cand) timeout 600 "$CB" "${COMMON[@]}" "${MTP[@]}" $(side_args cand) --chat "What is the capital of France? Answer in one word." \
   --reasoning none --temp 0 --gen 16 > "$OUT/paris.txt" 2> "$OUT/paris.err"
 echo "paris rc=$? [$(tr -d '\n' < "$OUT/paris.txt")]" | tee -a "$OUT/summary.txt"
 
@@ -42,7 +44,7 @@ run() {   # side mode smp rep -> prints "tok/s steps" line, keeps logs
   local side=$1 mode=$2 smp=$3 rep=$4 o="$OUT/m_$1_$2_$3_r$4" ma=() sa=(--temp 0)
   [ "$mode" = mtp2 ] && ma=("${MTP[@]}")
   [ "$smp" = t10 ] && sa=(--temp 1.0 --top-p 0.95 --min-p 0.005)
-  env $(side_env "$side") timeout 600 "$(bin_of "$side")" "${COMMON[@]}" "${ma[@]}" "${sa[@]}" --gen 256 --prompt "$PROMPT" > "$o.txt" 2> "$o.err"
+  env $(side_env "$side") timeout 600 "$(bin_of "$side")" "${COMMON[@]}" "${ma[@]}" $(side_args "$side") "${sa[@]}" --gen 256 --prompt "$PROMPT" > "$o.txt" 2> "$o.err"
   grep -h 'tg:' "$o.err" | sed -E 's/.*tg: ([0-9]+) tok in ([0-9.]+)s \(([0-9.]+) tok\/s\).*/\3 \1 \2/'
 }
 for mode_smp in "mtp0 greedy" "mtp2 t10"; do
@@ -59,7 +61,7 @@ g() { echo "$OUT/m_$1_mtp0_greedy_r$2.txt"; }
 echo "greedy text: base r1~r2 $(same "$(g base 1)" "$(g base 2)") | cand r1~base r1 $(same "$(g cand 1)" "$(g base 1)") | cand r2~base r2 $(same "$(g cand 2)" "$(g base 2)") (near-ties flip between runs; compare with base r1~r2)" | tee -a "$OUT/summary.txt"
 PPS=7210,28302; [ "${LONG:-0}" = 1 ] && PPS=7210,28302,113112
 for side in base cand; do
-  env $(side_env "$side") timeout 1200 "$(bin_of "$side")" "${COMMON[@]}" "${MTP[@]}" --bench --pp "$PPS" --tg 16 --repeats 1 > "$OUT/bench_$side.out" 2> "$OUT/bench_$side.err"
+  env $(side_env "$side") timeout 1200 "$(bin_of "$side")" "${COMMON[@]}" "${MTP[@]}" $(side_args "$side") --bench --pp "$PPS" --tg 16 --repeats 1 > "$OUT/bench_$side.out" 2> "$OUT/bench_$side.err"
   echo "prefill $side $(grep -oE '\| MTP \| [0-9]+ \| [0-9]+ \| [0-9]+ \| [0-9.]+' "$OUT/bench_$side.out" | awk -F'|' '{printf "pp%s=%s ", $4+0, $6+0}')" | tee -a "$OUT/summary.txt"
 done
 python3 - "$OUT/decode.txt" <<'PY' | tee -a "$OUT/summary.txt"
