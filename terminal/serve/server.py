@@ -5523,6 +5523,9 @@ class Service:
         # the thinking of the latest replies, by their answer's text, each beside the end of the prompt it answered
         # (_restore_reasoning)
         self.recent_reasoning: collections.OrderedDict[str, list[tuple[str, str]]] = collections.OrderedDict()
+        # lead patch (2026-12-24): the fingerprint of the conversation a request answers, set in _prepare and read by run()
+        # on the same handler thread; a remembered thinking comes back only into the exact same conversation
+        self._reasoning_fp = threading.local()
         self.fit_max_tokens = fit_max_tokens          # default: clamp the output cap to the room left; False (--no-fit-max-tokens) = 400
         self.aliases: list[str] = []                  # #297: other names of the model (the config's `aliases`)
         self.strict_model: bool = os.environ.get("STRATA_STRICT_MODEL", "").strip().lower() in ("1", "true", "yes", "on")
@@ -7256,6 +7259,7 @@ class Service:
             kwargs = {**kwargs, "enable_thinking": ling32_dialect.wants_thinking(kwargs)}
         fetched = self._note_unreadable_tool_images(messages, cancel, retained)
         self._restore_reasoning(messages, log=kwargs.get("enable_thinking") is not False)
+        self._reasoning_fp.fp = self._conv_fp(messages, len(messages))
         ids = encoded_ids = self.encode_prompt(messages, tools, kwargs)
         if force and (not thinking_enabled(kwargs) or self.inkling):   # Inkling: the call opens the reply (no thinking pass to wait for)
             ids = ids + self.tok.encode(force, parse_special=True)
@@ -7643,15 +7647,31 @@ class Service:
             norm.append([name, args])
         return text + ("\n\0" + json.dumps(norm, sort_keys=True, ensure_ascii=False) if norm else "")
 
-    def _remember_reasoning(self, ids, thinking, content, calls, reasoning):
-        """A finished reply's thinking, kept by its answer for _restore_reasoning, with the decoded end of its prompt."""
+    @staticmethod
+    def _fp_add(h, m):
+        """Add one message to a conversation fingerprint: role, content, tool calls and ids, never its thinking."""
+        h.update(json.dumps([m.get("role"), m.get("content"), m.get("tool_calls"), m.get("tool_call_id"), m.get("name")],
+                            sort_keys=True, ensure_ascii=False, default=str).encode("utf-8", "replace"))
+        h.update(b"\0")
+
+    @classmethod
+    def _conv_fp(cls, messages, end):
+        """Fingerprint of messages[:end] (lead patch): the exact conversation an assistant turn answered."""
+        h = hashlib.sha256()
+        for m in messages[:end]:
+            cls._fp_add(h, m)
+        return h.hexdigest()
+
+    def _remember_reasoning(self, ids, thinking, content, calls, reasoning, conv_fp=None):
+        """A finished reply's thinking, kept by its answer for _restore_reasoning, with the decoded end of its prompt and
+        (lead patch) the fingerprint of the conversation it answered."""
         key = self._answer_key(content, calls)
         if key and not reasoning and thinking:
             print(f"[strata] reasoning not remembered: the reply ({len(key)} chars) had no thinking", flush=True)
         if not key or not reasoning:
             return
         written = self.recent_reasoning.setdefault(key, [])
-        written.append((self.tok.decode(ids[-160:]), reasoning))
+        written.append((self.tok.decode(ids[-160:]), reasoning, conv_fp))
         del written[:-32]
         self.recent_reasoning.move_to_end(key)
         # every turn of a long agent thread keeps its thinking: a turn whose thinking was forgotten renders without it,
@@ -7666,11 +7686,14 @@ class Service:
         tokens, 3-4 s on a streamed arena); with it the prompt is what the model wrote."""
         if not self.recent_reasoning:
             return
+        h = hashlib.sha256()   # fingerprint of messages[:i] (lead patch: thinking only comes back into its own conversation)
         for i, m in enumerate(messages):
+            fp_before = h.copy().hexdigest()
+            self._fp_add(h, m)
             if m.get("role") != "assistant" or (m.get("reasoning_content") or "").strip():
                 continue
             key = self._answer_key(m.get("content"), m.get("tool_calls"))
-            r = self._reasoning_for(self.recent_reasoning.get(key), messages[i - 1] if i else None)
+            r = self._reasoning_for(self.recent_reasoning.get(key), messages[i - 1] if i else None, fp_before)
             if r:
                 m["reasoning_content"] = r
                 self.recent_reasoning.move_to_end(key)   # a conversation in use keeps its turns' thinking
@@ -7684,7 +7707,7 @@ class Service:
                       f"sent {key[n:n + 40]!r}, written {best[n:n + 40]!r}", flush=True)
 
     @staticmethod
-    def _reasoning_for(written, before):
+    def _reasoning_for(written, before, conv_fp=None):
         """The thinking of the reply that wrote this turn: among the replies with this answer, the one whose prompt
         ended with the message this turn follows.  No such reply, none: another turn's thinking would change this
         turn's text from one request to the next, and every request would leave the conversation cache there."""
@@ -7696,7 +7719,13 @@ class Service:
         tail = text.strip()[-48:] if isinstance(text, str) else ""
         if not tail:
             return None
-        for ctx, r in reversed(written):   # only the template's turn markers may follow it
+        for entry in reversed(written):   # only the template's turn markers may follow it
+            ctx, r = entry[0], entry[1]
+            # lead patch (2026-12-24): the reply must have answered exactly this conversation. Matching only the answer
+            # text and the last 48 characters gave chat B the thinking of chat D when both answered "I am ready." to
+            # questions with the same ending (a cross-conversation leak). No fingerprint on either side: no restore.
+            if conv_fp is not None and (len(entry) < 3 or entry[2] != conv_fp):
+                continue
             at = ctx.rfind(tail)
             if at >= 0 and len(ctx) - at - len(tail) <= 80:
                 return r
@@ -7750,6 +7779,8 @@ class Service:
                              deadline=None if self.queue_timeout_s is None else time.monotonic() + self.queue_timeout_s)
                 counted = True
             reasoning, content, calls = [], [], []
+            conv_fp = getattr(self._reasoning_fp, "fp", None)
+            self._reasoning_fp.fp = None
             for item in self._run_opencc(ids, thinking, tools, max_new, sampling, cancel, force, declared_only, deferred,
                                          **({"raw": True} if raw else {})):
                 if item[0] == "event" and item[1].kind in ("reasoning", "content"):
@@ -7757,7 +7788,7 @@ class Service:
                 elif item[0] == "event" and item[1].kind == "tool_call" and item[1].call is not None:
                     calls.append(item[1].call)
                 elif item[0] == "done" and not raw:
-                    self._remember_reasoning(ids, thinking, "".join(content), calls, "".join(reasoning).strip())
+                    self._remember_reasoning(ids, thinking, "".join(content), calls, "".join(reasoning).strip(), conv_fp)
                 yield item
         finally:
             if counted:

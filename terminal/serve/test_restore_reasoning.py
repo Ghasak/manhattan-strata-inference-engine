@@ -114,6 +114,46 @@ class RestoreReasoningSameAnswer(unittest.TestCase):
         self.assertNotIn("plan", prompt)
 
 
+class RestoreReasoningOtherConversation(unittest.TestCase):
+    """Lead patch (2026-12-24): two different conversations whose replies have the same answer text and whose questions
+    end with the same words. Each must get back only its own thinking, never the other one's."""
+
+    @classmethod
+    def setUpClass(cls):
+        cls.tok = ByteTokenizer()
+        cls.engine = MockEngine(cls.tok, ["<think>\nsecret of chat one\n</think>\n\nready",
+                                          "<think>\nsecret of chat two\n</think>\n\nready"], max_context=8192)
+        cls.svc = Service(cls.engine, cls.tok, ChatTemplate(ROOT / "serve/chat_template.jinja"))
+        cls.httpd = serve(cls.svc, port=0)
+        cls.base = f"http://127.0.0.1:{cls.httpd.server_address[1]}"
+
+    @classmethod
+    def tearDownClass(cls):
+        cls.httpd.shutdown()
+        cls.httpd.server_close()
+
+    def chat(self, messages):
+        req = urllib.request.Request(self.base + "/v1/chat/completions", data=json.dumps({"messages": messages}).encode(),
+                                     headers={"Content-Type": "application/json"})
+        with urllib.request.urlopen(req, timeout=30) as r:
+            r.read()
+        return self.tok.decode(self.engine.last_prompt)
+
+    def test_thinking_never_crosses_conversations(self):
+        u = lambda s: {"role": "user", "content": s}
+        ready = {"role": "assistant", "content": "ready"}
+        one = u("chat ONE, remember code 1111. Reply with one short sentence that says you are ready.")
+        two = u("chat TWO, remember code 2222. Reply with one short sentence that says you are ready.")
+        self.chat([one])   # thinking "secret of chat one"
+        self.chat([two])   # thinking "secret of chat two"
+        p1 = self.chat([one, ready, u("what is the code?")])
+        p2 = self.chat([two, ready, u("what is the code?")])
+        self.assertIn("secret of chat one", p1)
+        self.assertNotIn("secret of chat two", p1)
+        self.assertIn("secret of chat two", p2)
+        self.assertNotIn("secret of chat one", p2)
+
+
 class RestoreReasoningToolCall(unittest.TestCase):
     """A tool-call turn has no answer text: its thinking is found by the call (name and arguments)."""
     TOOLS = [{"type": "function", "function": {"name": "get", "description": "d",
