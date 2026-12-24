@@ -14,6 +14,7 @@
 
 #include <algorithm>
 #include <cstdint>
+#include <functional>
 #include <memory>
 #include <random>
 #include <string>
@@ -28,6 +29,7 @@ struct NcEngineOpts {
     int peer_direct_signal = -1;        // -1 = read STRATA_PEER_DIRECT_SIGNAL env (default 0), 0 = off, 1 = hardware mapped-flag handoff
     int split_block = -1;               // -1 = auto balanced split across gpu_ids
     std::vector<int> split_blocks;      // --split-blocks CSV: block cut points for N GPUs (N-1 strictly increasing indices in 1..n_blocks-1); empty = auto
+    int prefill_pipe = -1;              // --prefill-pipe 0|1: pipelined N-GPU prefill (chunk k+1 on stage i-1 overlaps chunk k on stage i); -1 = auto (1 when >1 GPU, no peer/elastic)
     int max_ctx = 8192;                 // max KV context length
     int max_chunk = 0;                  // max prefill chunk size (0 = auto: 256..4096 based on VRAM headroom)
     double vram_reserve_gib = 0.375;    // safety VRAM headroom per GPU (384 MiB)
@@ -318,6 +320,11 @@ public:
                                  int* out_greedy_id,
                                  std::string& err);
 
+    // --serve multi-chunk prefill hook: called after each internal trunk chunk completes (tokens done in this call,
+    // tokens requested in this call). Return false to stop producing further chunks (STOP). Null = no callback.
+    std::function<bool(int, int)> prefill_chunk_cb;
+    bool prefill_pipe_enabled() const { return opts_.prefill_pipe > 0; }
+
     bool has_mmproj() const;
     bool encode_image_file(const std::string& path, std::vector<uint16_t>& out_bf16,
                            int& out_tokens, std::string& err) const;
@@ -352,6 +359,11 @@ private:
                             std::vector<float>* out_last_logits,
                             int* out_greedy_id,
                             std::string& err);
+    bool forward_input_pipelined(const int* token_ids, const uint16_t* emb_bf16, int T,
+                                 bool need_full_logits,
+                                 std::vector<float>* out_last_logits,
+                                 int* out_greedy_id,
+                                 std::string& err);
 
     struct Impl;
     std::unique_ptr<Impl> impl_;

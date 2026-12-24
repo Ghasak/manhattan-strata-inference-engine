@@ -119,6 +119,7 @@ void print_usage() {
         "                         primary when both cards are alike (default 0: the order given is used)\n"
         "  --split B              Block split index for 2-GPU pipeline (default: auto=21)\n"
         "  --split-blocks CSV     Block cut points for N GPUs: N-1 increasing block indices, e.g. 5,12,19,26,33 (default: auto by free VRAM)\n"
+        "  --prefill-pipe 0|1     Pipelined N-GPU prefill: stage i-1 runs chunk k+1 while stage i runs chunk k (default: auto)\n"
         "  --ctx N                Max KV context length (default: 8192)\n"
         "  --chunk N              Prefill chunk size (default: 0 = auto 256..4096)\n"
         "  --vram-experts-gb F    Cap VRAM expert cache per GPU in GiB (-1 = auto fill)\n"
@@ -577,34 +578,66 @@ int run_serve(NcEngine& eng, const NcEngineOpts& opts) {
                 eng.reset_stats();
                 auto t0 = std::chrono::steady_clock::now();
                 int off = 0;
+                const bool pipe_mode = eng.prefill_pipe_enabled();
                 while (off < delta) {
                     if (is_stopped()) {
                         stopped_prefill = true;
                         break;
                     }
-                    int chunk = std::min(delta - off, step_chunk);
+                    // --prefill-pipe: hand the engine the whole remainder (up to the split checkpoint) so its internal
+                    // chunks overlap across the GPU stages; the chunk callback below prints PP progress per chunk.
+                    int chunk = pipe_mode ? (delta - off) : std::min(delta - off, step_chunk);
                     if (split_pos > reused + off && reused + off + chunk > split_pos) {
                         chunk = split_pos - (reused + off);
                     }
                     const bool is_last = (off + chunk == delta);
                     const bool want_logits = is_last && (max_new > 0) && (temp > 0.0f);
                     int* greedy_ptr = (is_last && max_new > 0) ? &next_id : nullptr;
-                    if (!eng.forward_tokens(ids.data() + reused + off, chunk, want_logits,
-                                            want_logits ? &logits : nullptr, greedy_ptr, err)) {
+                    const int off0 = off;
+                    const int pos_before = eng.cur_pos();
+                    if (pipe_mode) {
+                        eng.prefill_chunk_cb = [&](int done, int total) -> bool {
+                            (void)total;
+                            const int abs_off = off0 + done;
+                            const double cur_pp_ms = std::chrono::duration<double, std::milli>(
+                                std::chrono::steady_clock::now() - t0).count();
+                            const double pp_tps = (cur_pp_ms > 1e-6) ? ((double)abs_off * 1000.0 / cur_pp_ms) : 0.0;
+                            std::printf("PP %d %zu %.2f %.2f\n", reused + abs_off, ids.size(), cur_pp_ms, pp_tps);
+                            std::fflush(stdout);
+                            return !is_stopped();
+                        };
+                    }
+                    const bool fwd_ok = eng.forward_tokens(ids.data() + reused + off, chunk, want_logits,
+                                                           want_logits ? &logits : nullptr, greedy_ptr, err);
+                    if (pipe_mode) eng.prefill_chunk_cb = nullptr;
+                    if (!fwd_ok) {
                         std::printf("ERR %s\n", err.c_str());
                         std::fflush(stdout);
                         prefill_err = true;
                         break;
                     }
-                    off += chunk;
+                    const int processed = pipe_mode ? (eng.cur_pos() - pos_before) : chunk;
+                    if (processed <= 0) {
+                        std::printf("ERR prefill_made_no_progress\n");
+                        std::fflush(stdout);
+                        prefill_err = true;
+                        break;
+                    }
+                    off += processed;
                     if (split_pos > 0 && reused + off == split_pos && eng.cur_pos() >= 16) {
                         eng.save_prefix_checkpoint();
                     }
-                    const double cur_pp_ms = std::chrono::duration<double, std::milli>(
-                        std::chrono::steady_clock::now() - t0).count();
-                    const double pp_tps = (cur_pp_ms > 1e-6) ? ((double)off * 1000.0 / cur_pp_ms) : 0.0;
-                    std::printf("PP %d %zu %.2f %.2f\n", reused + off, ids.size(), cur_pp_ms, pp_tps);
-                    std::fflush(stdout);
+                    if (!pipe_mode) {
+                        const double cur_pp_ms = std::chrono::duration<double, std::milli>(
+                            std::chrono::steady_clock::now() - t0).count();
+                        const double pp_tps = (cur_pp_ms > 1e-6) ? ((double)off * 1000.0 / cur_pp_ms) : 0.0;
+                        std::printf("PP %d %zu %.2f %.2f\n", reused + off, ids.size(), cur_pp_ms, pp_tps);
+                        std::fflush(stdout);
+                    }
+                    if (processed < chunk) {
+                        stopped_prefill = true;   // STOP arrived during a multi-chunk call; drained chunks were kept
+                        break;
+                    }
                 }
                 if (prefill_err) continue;
 
@@ -790,6 +823,7 @@ int main(int argc, char** argv) {
                 return 2;
             }
         }
+        else if (a == "--prefill-pipe") opts.prefill_pipe = (std::atoi(nx().c_str()) != 0) ? 1 : 0;
         else if (a == "--ctx") opts.max_ctx = std::atoi(nx().c_str());
         else if (a == "--chunk") opts.max_chunk = std::max(0, std::atoi(nx().c_str()));
         else if (a == "--vram-experts-gb") opts.vram_experts_cap_gib = std::atof(nx().c_str());
