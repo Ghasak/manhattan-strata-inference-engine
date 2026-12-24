@@ -1,0 +1,53 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="940" height="400" viewBox="0 0 940 400" role="img" aria-label="git-flow in this fork: master, hotfix, release, develop, feature and upstream-main lanes" font-family="-apple-system,BlinkMacSystemFont,'Segoe UI',Helvetica,Arial,sans-serif">
+<title>git-flow in this fork: master, hotfix, release, develop, feature and upstream-main lanes</title>
+<defs><marker id="arr" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0,0 L10,5 L0,10 z" fill="#666666"/></marker></defs>
+<rect width="940" height="400" rx="10" fill="#ffffff"/>
+<line x1="200" y1="60" x2="920" y2="60" stroke="#e6e8eb" stroke-width="2"/>
+<text x="20" y="58" font-size="14" font-weight="600" fill="#191919" text-anchor="start">master</text>
+<text x="20" y="75" font-size="12" font-weight="400" fill="#666666" text-anchor="start">releases, tagged vX.Y.Z</text>
+<line x1="200" y1="115" x2="920" y2="115" stroke="#e6e8eb" stroke-width="2"/>
+<text x="20" y="113" font-size="14" font-weight="600" fill="#191919" text-anchor="start">hotfix/vX.Y.Z</text>
+<text x="20" y="130" font-size="12" font-weight="400" fill="#666666" text-anchor="start">from master, back to both</text>
+<line x1="200" y1="170" x2="920" y2="170" stroke="#e6e8eb" stroke-width="2"/>
+<text x="20" y="168" font-size="14" font-weight="600" fill="#191919" text-anchor="start">release/vX.Y.Z</text>
+<text x="20" y="185" font-size="12" font-weight="400" fill="#666666" text-anchor="start">version + tracker only</text>
+<line x1="200" y1="225" x2="920" y2="225" stroke="#e6e8eb" stroke-width="2"/>
+<text x="20" y="223" font-size="14" font-weight="600" fill="#191919" text-anchor="start">develop</text>
+<text x="20" y="240" font-size="12" font-weight="400" fill="#666666" text-anchor="start">integration, next release</text>
+<line x1="200" y1="280" x2="920" y2="280" stroke="#e6e8eb" stroke-width="2"/>
+<text x="20" y="278" font-size="14" font-weight="600" fill="#191919" text-anchor="start">feature/&lt;name&gt;</text>
+<text x="20" y="295" font-size="12" font-weight="400" fill="#666666" text-anchor="start">one change, one PR</text>
+<line x1="200" y1="335" x2="920" y2="335" stroke="#e6e8eb" stroke-width="2"/>
+<text x="20" y="333" font-size="14" font-weight="600" fill="#191919" text-anchor="start">upstream-main</text>
+<text x="20" y="350" font-size="12" font-weight="400" fill="#666666" text-anchor="start">mirror of Niko1221/Strata</text>
+<circle cx="230" cy="335" r="7" fill="#008a17" stroke="#ffffff" stroke-width="2"/>
+<text x="230" y="361" font-size="12" font-weight="400" fill="#666666" text-anchor="middle">v0.2.41</text>
+<path d="M230,335 C260,335 260,225 290,225" fill="none" stroke="#008a17" stroke-width="2.5"/>
+<circle cx="290" cy="225" r="7" fill="#f47230" stroke="#ffffff" stroke-width="2"/>
+<text x="290" y="211" font-size="12" font-weight="400" fill="#666666" text-anchor="middle">12 patch commits</text>
+<path d="M290,225 C330,225 330,280 370,280" fill="none" stroke="#00b894" stroke-width="2.5"/>
+<path d="M370,280 L430,280" fill="none" stroke="#00b894" stroke-width="2.5"/>
+<circle cx="370" cy="280" r="7" fill="#00b894" stroke="#ffffff" stroke-width="2"/>
+<circle cx="430" cy="280" r="7" fill="#00b894" stroke="#ffffff" stroke-width="2"/>
+<path d="M430,280 C470,280 470,225 510,225" fill="none" stroke="#00b894" stroke-width="2.5"/>
+<circle cx="510" cy="225" r="7" fill="#f47230" stroke="#ffffff" stroke-width="2"/>
+<text x="510" y="211" font-size="12" font-weight="400" fill="#666666" text-anchor="middle">PR merged</text>
+<path d="M510,225 C550,225 550,170 590,170" fill="none" stroke="#d28e05" stroke-width="2.5"/>
+<circle cx="590" cy="170" r="7" fill="#d28e05" stroke="#ffffff" stroke-width="2"/>
+<text x="590" y="156" font-size="12" font-weight="400" fill="#666666" text-anchor="middle">release/v0.0.1</text>
+<path d="M590,170 C630,170 630,60 670,60" fill="none" stroke="#d28e05" stroke-width="2.5"/>
+<circle cx="670" cy="60" r="9" fill="#257de0" stroke="#ffffff" stroke-width="2"/>
+<text x="670" y="44" font-size="13" font-weight="600" fill="#191919" text-anchor="middle">tag v0.0.1</text>
+<path d="M590,170 C640,170 660,225 700,225" fill="none" stroke="#d28e05" stroke-width="2.5"/>
+<circle cx="700" cy="225" r="7" fill="#f47230" stroke="#ffffff" stroke-width="2"/>
+<text x="700" y="249" font-size="12" font-weight="400" fill="#666666" text-anchor="middle">back-merge</text>
+<path d="M670,60 C720,60 720,115 770,115" fill="none" stroke="#e24d8b" stroke-width="2.5" stroke-dasharray="5 4"/>
+<circle cx="770" cy="115" r="7" fill="#e24d8b" stroke="#ffffff" stroke-width="2"/>
+<text x="770" y="101" font-size="12" font-weight="400" fill="#666666" text-anchor="middle">hotfix (when needed)</text>
+<path d="M770,115 C820,115 820,60 870,60" fill="none" stroke="#e24d8b" stroke-width="2.5" stroke-dasharray="5 4"/>
+<path d="M770,115 C830,115 840,225 890,225" fill="none" stroke="#e24d8b" stroke-width="2.5" stroke-dasharray="5 4"/>
+<circle cx="870" cy="60" r="9" fill="#257de0" stroke="#ffffff" stroke-width="2"/>
+<text x="870" y="44" font-size="13" font-weight="600" fill="#191919" text-anchor="middle">v0.0.2</text>
+<circle cx="890" cy="225" r="7" fill="#f47230" stroke="#ffffff" stroke-width="2"/>
+<text x="20" y="26" font-size="13" font-weight="600" fill="#666666" text-anchor="start">Figure 3 — branching model (time runs left to right; dashed = future)</text>
+</svg>

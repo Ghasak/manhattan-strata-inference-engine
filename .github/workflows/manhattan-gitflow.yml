@@ -1,0 +1,17 @@
+# Manhattan fork: the git-flow guard (docs/manhattan/BRANCHING.md). Required check "gitflow-guard" on master and develop.
+name: manhattan-gitflow
+on:
+  pull_request:
+    types: [opened, edited, reopened, synchronize]
+permissions:
+  contents: read
+jobs:
+  gitflow-guard:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: branch names, merge direction, release tracker
+        env:
+          HEAD_REF: ${{ github.head_ref }}
+          BASE_REF: ${{ github.base_ref }}
+        run: bash tools/gitflow/check.sh pr "$HEAD_REF" "$BASE_REF"

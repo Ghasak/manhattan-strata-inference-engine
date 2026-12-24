@@ -1,0 +1,3 @@
+#!/usr/bin/env bash
+# Install once per working copy: git config core.hooksPath tools/gitflow/hooks
+exec "$(git rev-parse --show-toplevel)/tools/gitflow/check.sh" commit
