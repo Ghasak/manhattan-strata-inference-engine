@@ -12,7 +12,7 @@ with one extra branch for the upstream mirror. The rules below are enforced (see
 
 | Branch | Lives | Created from | Merges into | What goes in |
 |---|---|---|---|---|
-| `master` | forever (default branch) | — | — | **only** release and hotfix merges; every merge commit is tagged `vX.Y.Z`; the rig runs tags from here |
+| `master` | forever (default branch) | — | — | **only** release and hotfix merges; every merge commit is tagged `manhattan-vX.Y.Z` (from v0.1.0; `v0.0.1` kept); the rig runs tags from here |
 | `develop` | forever | `master` | `release/*` | the next release: merged features |
 | `feature/<name>` | until merged | `develop` | `develop` | one idea or change (an `I-…` from [IDEAS.md](IDEAS.md)); lowercase name, e.g. `feature/dsa-indexer-long-prompt` |
 | `release/vX.Y.Z` | until merged | `develop` | `master` **and** `develop` | version bump, [RELEASES.md](RELEASES.md) entry, figures, small fixes only — no new features |
@@ -27,7 +27,7 @@ feature and release stays visible in the history, as in the model.
 | Where | Rule |
 |---|---|
 | GitHub ruleset on `master` and `develop` | changes only by pull request · required check **`gitflow-guard`** · no force push · no deletion |
-| GitHub ruleset on tags `v*` | release tags cannot be moved or deleted |
+| GitHub ruleset on tags `v*` and `manhattan-v*` | release tags cannot be moved or deleted |
 | Workflow `.github/workflows/manhattan-gitflow.yml` (job `gitflow-guard`) | runs `tools/gitflow/check.sh pr <head> <base>`: branch names follow the table; only `release/*` / `hotfix/*` into `master`; only `feature/*`, `release/*`, `hotfix/*` into `develop`; a release or hotfix must match `MANHATTAN_VERSION` and have its row + section in `RELEASES.md` |
 | Local hook `tools/gitflow/hooks/pre-commit` | no direct commits on `master`, `develop` or `upstream-main`; branch names follow the table |
 | Upstream workflows (`.github/workflows/*` from Strata) | disabled in this repository's settings, so they never run here; the files stay unchanged for clean upstream merges |
@@ -57,7 +57,7 @@ git checkout develop && git pull && git checkout -b release/vX.Y.Z
 # MANHATTAN_VERSION + docs/manhattan/RELEASES.md row and section (+ figures), commit, push
 gh pr create --base master  --head release/vX.Y.Z --title "Release vX.Y.Z"
 gh pr merge --merge                                   # then tag the merge commit on master:
-git checkout master && git pull && git tag -a vX.Y.Z -m "vX.Y.Z" && git push origin vX.Y.Z
+git checkout master && git pull && git tag -a manhattan-vX.Y.Z -m "Manhattan vX.Y.Z" && git push origin manhattan-vX.Y.Z
 gh release create vX.Y.Z --notes-file <notes>
 gh pr create --base develop --head release/vX.Y.Z --title "Back-merge release vX.Y.Z" && gh pr merge --merge --delete-branch
 
@@ -72,3 +72,7 @@ git push origin upstream/main:upstream-main          # mirror only, never a pull
 ```
 
 Taking a new upstream release into our code is a feature: see [MAINTAINING.md](MAINTAINING.md) §3.
+
+> **Tag names.** The fork carries upstream's own tags `v0.1.0` … `v0.2.41`. Our release numbers start again at 0.x, so
+> from v0.1.0 our release tags use the prefix `manhattan-` (`manhattan-v0.1.0`); `v0.0.1` did not collide and stays.
+> `MANHATTAN_VERSION` holds the plain number (`0.1.0`).

@@ -11,7 +11,83 @@ format. The upstream base is recorded in every row.
 
 | Version | Date | Upstream base | Model(s) | Headline | Enhancements | Rig build / profile | Status |
 |---|---|---|---|---|---|---|---|
+| [v0.1.0](#v010) | 2026-12-25 | Strata v0.2.41 (`b931c306`) | NemoChonk-Nano-95B-A7B (Mistral 5 Nano) | Faster prompts (tiled expert + indexer kernels) and decode (draft-word list) | E-013 … E-015 | not built on the rig yet | candidate |
 | [v0.0.1](#v001) | 2026-12-24 | Strata v0.2.41 (`b931c306`) | NemoChonk-Nano-95B-A7B (Mistral 5 Nano) | First release: 6-card P100 + V100 support for the nc engine | E-001 … E-012 | build-016 / profile-019 | **live** |
+
+---
+
+## v0.1.0
+
+*2026-12-25 · tag `manhattan-v0.1.0` · upstream base Strata v0.2.41 (`b931c306`) · released through `release/v0.1.0`*
+
+**Model:** NemoChonk-Nano-95B-A7B (Mistral 5 Nano), CHiPS-Abliterated **UD-Q4_K_XL** GGUF + `mmproj-BF16.gguf`
+(vision) + `mtp-…-Q8_0.gguf` (MTP drafter) + Mistral `tekken.json` tokenizer. Engine: `strata-nemochonk`
+(the `nc` engine in `engine/src/nemochonk/`). Upstream base unchanged: Strata v0.2.41.
+
+**Rig:** 4 × Tesla P100 (one 12 GB, three 16 GB) + 2 × Tesla V100-PCIE-16GB, CUDA 12.9, split `5,11,17,23,32`,
+all 14,848 experts in VRAM.
+
+### Enhancements
+
+| ID | Change | Area | Files | Measured effect | Switch |
+|---|---|---|---|---|---|
+| E-013 | MTP draft head over a measured token list: 32,768 token ids built by `tools/manhattan/draft_vocab.py` from 4 M tokens of code + docs, covering 99.81 % | decode speed | `nc_engine.hpp`, `nc_engine.cu`, `nc_main.cpp`, `tools/manhattan/draft_vocab.py` | CLI decode (MTP depth 2, temp 1.0): 73.70 → 79.87 tok/s (+8.4 %, median n=4); PP unchanged (1,090.8 vs 1,090.3 tok/s) | `--mtp-draft-vocab PATH` |
+| E-014 | Tiled fp32 grouped MXFP4 prefill expert kernel for P100 / V100: 64 tokens × 64 rows per block, weights decoded once into shared memory, 4 × 4 fma per thread, exact fp32 | prompt speed | `nc_kernels.cu`, `nc_kernels.cuh`, `nc_engine.cu`, `nc_unit_test.cpp` | CLI PP at 7,210 / 28,302 / 113,112 tokens: 1,092.9 / 1,243.2 / 1,138.2 → 1,441.3 / 1,490.7 / 1,573.1 tok/s (+31.9 / +19.9 / +38.2 %); micro-bench ×3.86 on P100, ×2.08 on V100; decode unchanged | on by default; `STRATA_NC_MXFP4_TILE=0` turns it off |
+| E-015 | Tiled fp32 DSA indexer prefill scorer: 32 queries × 64 keys per block | prompt speed | `nc_kernels.cu`, `nc_kernels.cuh`, `nc_engine.cu`, `nc_unit_test.cpp` | 113k PP +14.2 % (3 / 3 alternating pairs), 28k +3.1 %; kernel ~5× faster | on by default; `STRATA_NC_DSA_TILE=0` turns it off |
+
+### Ideas behind this release
+
+From [IDEAS.md](IDEAS.md): I-006 (tiled MXFP4 prefill expert kernel, E-014), I-015 (draft-word list, E-013) and
+part 1 of I-001 (tiled prefill scorer, E-015).
+
+### Where each gain came from
+
+| Gain | Idea | Source repository |
+|---|---|---|
+| Reading speed + first token | tiled expert kernel, tiled indexer scorer | Scream-P100 (Megla123, MIT) |
+| Writing speed | draft-word list | upstream Strata (Niko1221, MIT), main engine |
+| Agreed on the first fix, no merged gain yet | — | Strata-V100 (jmnargi, MIT) |
+
+### Files touched (v0.0.1 → v0.1.0)
+
+| File | Lines + / − | Enhancements |
+|---|---|---|
+| `engine/src/nemochonk/nc_kernels.cu` | +244 / −3 | E-014, E-015 |
+| `engine/src/nemochonk/nc_unit_test.cpp` | +126 / −2 | E-014, E-015 |
+| `docs/manhattan/IDEAS.md` | +81 / −4 | I-001, I-006, I-015, credits |
+| `tools/manhattan/ab-nc.sh` | +79 / −0 | A/B runs (E-013 … E-015) |
+| `tools/manhattan/draft_vocab.py` | +73 / −0 | E-013 |
+| `engine/src/nemochonk/nc_engine.cu` | +61 / −4 | E-013, E-014 |
+| `engine/src/nemochonk/nc_kernels.cuh` | +9 / −3 | E-014, E-015 |
+| `tools/manhattan/rig.env` | +9 / −0 | A/B runs (E-013 … E-015) |
+| `engine/src/nemochonk/nc_engine.hpp` | +3 / −0 | E-013 |
+| `engine/src/nemochonk/nc_main.cpp` | +2 / −0 | E-013 |
+| docs + figures (`README.md`, `docs/manhattan/RELEASES.md`, `tools/manhattan/figures/make_figures.py`, `docs/manhattan/figures/*.svg`, `MANHATTAN_VERSION`) | this release | — |
+
+### Measured (rig, 2026-12-25)
+
+HTTP front end, `bench/bench.py`, temperature 1.0 / top_p 0.95, 256 output tokens, same session: v0.0.1 live on
+:8091 vs the v0.1.0 candidate on :18091 with `--mtp-draft-vocab`. TGS tok/s / PP tok/s / TTFT s:
+
+| Prompt | v0.0.1 | v0.1.0 candidate |
+|---|---|---|
+| 703 tokens (n=3) | 98.9 / 424.0 / 1.658 s | **101.4** / **442.0** / **1.591 s** |
+| 28,302 tokens (n=2) | 68.7 / 1,240.8 / 22.81 s | **69.3** / **1,430.2** / **19.82 s** |
+| 113,112 tokens (n=1) | 50.9 / 1,031.1 / 109.7 s | 69.4 / **1,970.7** / **57.4 s** |
+
+The 113k TGS jump is one run with a different MTP acceptance (0.49 vs 0.77); do not read it as a decode gain.
+
+| Gates | Result |
+|---|---|
+| Smoke | text pass · picture pass |
+| 4-chat parking | 3 / 3, restore 14 ms |
+| Engine log | 0 errors |
+
+### Known limits
+
+Greedy text can differ at near-ties (`atomicAdd` order, as in v0.0.1). The tiles are exact fp32, but the summation
+order differs, so long greedy text is not byte-identical to v0.0.1. Decode ideas from Scream-P100 (I-019, I-026)
+measured too small and are parked.
 
 ---
 
@@ -88,5 +164,5 @@ runs (upstream `atomicAdd` order).
 2. Set `MANHATTAN_VERSION` to `X.Y.Z`; add the table row and a `## vX.Y.Z` section (model, upstream base, enhancements
    with IDs, ideas, files touched with `git diff --numstat`, measured results, known limits); move finished ideas in
    [IDEAS.md](IDEAS.md) to *done*; re-run `tools/manhattan/figures/make_figures.py` if the numbers changed.
-3. Pull request into `master`; after the merge tag the merge commit `vX.Y.Z` and publish a GitHub release; pull request
+3. Pull request into `master`; after the merge tag the merge commit `manhattan-vX.Y.Z` (the plain `vX.Y.Z` names belong to upstream tags in this fork) and publish a GitHub release; pull request
    the same branch into `develop`.

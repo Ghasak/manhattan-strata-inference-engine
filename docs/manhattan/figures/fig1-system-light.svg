@@ -15,7 +15,7 @@
 <text x="585" y="72" font-size="15" font-weight="600" fill="#191919" text-anchor="middle">strata-nemochonk</text>
 <text x="585" y="98" font-size="13" font-weight="400" fill="#666666" text-anchor="middle">nc engine (C++/CUDA)</text>
 <text x="585" y="118" font-size="13" font-weight="400" fill="#666666" text-anchor="middle">--serve line protocol</text>
-<text x="585" y="138" font-size="13" font-weight="400" fill="#666666" text-anchor="middle">E-001 … E-011</text>
+<text x="585" y="138" font-size="13" font-weight="400" fill="#666666" text-anchor="middle">E-001 … E-015</text>
 <rect x="710" y="40" width="210" height="120" rx="8" fill="#f6f8fa" stroke="#c9ced6" stroke-width="1.5"/>
 <text x="815" y="72" font-size="15" font-weight="600" fill="#191919" text-anchor="middle">6 GPUs</text>
 <text x="815" y="98" font-size="13" font-weight="400" fill="#666666" text-anchor="middle">4 × P100 + 2 × V100</text>
