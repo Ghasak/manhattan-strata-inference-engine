@@ -124,6 +124,7 @@ void print_usage() {
         "                         (no per-layer router readback / host wait) and async GPU boundary hand-off (default: auto)\n"
         "  --ctx N                Max KV context length (default: 8192)\n"
         "  --chunk N              Prefill chunk size (default: 0 = auto 256..4096)\n"
+        "  --chunk-cap N          Largest prefill chunk (sizes the per-GPU scratch) but keep the --prefill-pipe chunk plan\n"
         "  --vram-experts-gb F    Cap VRAM expert cache per GPU in GiB (-1 = auto fill)\n"
         "  --vram-reserve-gb F    VRAM headroom per GPU in GiB (default: 0.375)\n"
         "  --elastic 0|1          Enable CUDA VMM elastic KV <-> experts VRAM borrowing (default: 0)\n"
@@ -829,6 +830,8 @@ int main(int argc, char** argv) {
         else if (a == "--decode-fast") opts.decode_fast = (std::atoi(nx().c_str()) != 0) ? 1 : 0;
         else if (a == "--ctx") opts.max_ctx = std::atoi(nx().c_str());
         else if (a == "--chunk") { opts.max_chunk = std::max(0, std::atoi(nx().c_str())); opts.chunk_explicit = true; }
+        // --chunk-cap: only the ceiling (smaller scratch = more VRAM for experts); the pipelined prefill still plans its chunk.
+        else if (a == "--chunk-cap") { opts.max_chunk = std::max(0, std::atoi(nx().c_str())); opts.chunk_explicit = false; }
         else if (a == "--vram-experts-gb") opts.vram_experts_cap_gib = std::atof(nx().c_str());
         else if (a == "--vram-reserve-gb") opts.vram_reserve_gib = std::atof(nx().c_str());
         else if (a == "--elastic") {
