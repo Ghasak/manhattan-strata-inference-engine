@@ -41,6 +41,7 @@ Status: **open** (not started) · **active** (a feature branch exists) · **done
 
 | ID | Idea | Release | Result |
 |---|---|---|---|
+| I-042 | Fast image encoding: GPU patch embed / merger / encoder blocks, weights read once, parallel per-card encode, encoded-image cache (ours, hotfix) | v0.2.1 (E-021), 2026-12-25 | operator screenshot: 1 new image TTFT 88 → 15.8 s; 4 new images > 300 → 22.7 s; repeated images 10.0 s; same encoder output |
 | I-020 | Column-major expert DOWN with relu² zero skip in decode / verify; MTP verify through the batched kernels | v0.2.0 (E-016), 2026-12-25 | decode MTP depth 2 temp 1.0 76.00 → **91.78 tok/s (+20.8 %)**, drafter off 70.19 → 73.17 (+4.2 %), n=4; 113k prefill −1.8 % |
 | I-038 | Q8_0 down projections (dense FFN, shared expert) via a column copy with relu² zero skip (new idea, ours) | v0.2.0 (E-017), 2026-12-25 | on/off: drafter off +1.6 %, MTP depth 2 +6.3 % (n=3, acceptance-noisy); P100 K 12,288 M 1 203 → 45 µs |
 | I-001 | DSA indexer + top-k for long prompts: part 1 tiled scorer (v0.1.0), part 2 sampled-threshold top-k | v0.1.0 (E-015) + v0.2.0 (E-018), 2026-12-25 | part 1: 113k PP +14 %; part 2: 113k PP 2,446.8 → **2,673.4 tok/s (+9.3 %)** |
