@@ -4,7 +4,7 @@
     python3 tools/manhattan/figures/make_figures.py
 
 Plain SVG (no dependencies) so GitHub shows them in README.md through <picture> (light / dark). Numbers come from
-docs/manhattan/RELEASES.md (v0.1.0); update DATA below when a release changes them, then re-run.
+docs/manhattan/RELEASES.md (v0.2.0); update DATA below when a release changes them, then re-run.
 Chart colors: the validated categorical pair (blue / orange), checked with the dataviz validator for both surfaces.
 """
 from __future__ import annotations
@@ -22,10 +22,10 @@ THEMES = {
 }
 FONT = "-apple-system,BlinkMacSystemFont,'Segoe UI',Helvetica,Arial,sans-serif"
 
-DATA = {  # v0.1.0, HTTP front end, temperature 1.0 / top_p 0.95, 256 output tokens (docs/manhattan/RELEASES.md)
+DATA = {  # v0.2.0, HTTP front end, temperature 1.0 / top_p 0.95, 256 output tokens (docs/manhattan/RELEASES.md)
     "sizes": ["703 tokens", "28,302 tokens", "113,112 tokens"],
-    "tgs": {"fork": [101.4, 69.3, 69.4], "prev": [72.6, 59.5, 64.8]},
-    "pp": {"fork": [442, 1430, 1971], "prev": [365, 1245, 1605]},
+    "tgs": {"fork": [107.3, 83.2, 83.5], "prev": [72.6, 59.5, 64.8]},
+    "pp": {"fork": [474, 2114, 2315], "prev": [365, 1245, 1605]},
 }
 CARDS = [  # (card, blocks, expert GiB, note)
     ("P100 12 GB", "blocks 0–4", "3.2", "sm_60 · FP32"),
@@ -160,15 +160,15 @@ def fig_gitflow(theme: str):
 def fig_speed(theme: str):
     t = THEMES[theme]
     s = Svg(940, 380, t, "Speed of this fork vs the previous engine: decode and prompt read at three prompt sizes")
-    s.text(20, 26, "Figure 4 — v0.1.0 vs the rig's previous engine (HTTP front end, temp 1.0, 256 tokens out)", 13, 600, t["ink2"], "start")
+    s.text(20, 26, "Figure 4 — v0.2.0 vs the rig's previous engine (HTTP front end, temp 1.0, 256 tokens out)", 13, 600, t["ink2"], "start")
     lx = 20
-    for col, label in ((t["s1"], "This fork v0.1.0 — Mistral 5 Nano (NemoChonk-95B-A7B)"),
+    for col, label in ((t["s1"], "This fork v0.2.0 — Mistral 5 Nano (NemoChonk-95B-A7B)"),
                        (t["s2"], "Previous engine — Strata v0.2.23, Qwen3.8-Flash-Next")):
         s.parts.append(f'<rect x="{lx}" y="44" width="14" height="14" rx="3" fill="{col}"/>')
         s.text(lx + 22, 56, label, 13, 400, anchor="start")
         lx += 440
     panels = [("Decode speed (tokens/s, higher is better)", DATA["tgs"], 120, "{:.1f}"),
-              ("Prompt read speed (tokens/s, higher is better)", DATA["pp"], 2000, "{:,.0f}")]
+              ("Prompt read speed (tokens/s, higher is better)", DATA["pp"], 2500, "{:,.0f}")]
     for p, (title, vals, vmax, fmt) in enumerate(panels):
         x0, y0, pw, ph = 50 + p * 460, 100, 400, 210
         s.text(x0, y0 - 14, title, 13, 600, anchor="start")
