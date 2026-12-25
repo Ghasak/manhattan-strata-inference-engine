@@ -3548,6 +3548,8 @@ __global__ void __launch_bounds__(512, 2) k_mqa_attn_lpk16(const __nv_bfloat16* 
             }
         }
         const bool valid = s_pos[key] >= 0;
+        // a tile with no valid key (short context: the list is 0..kv_len-1 then -1) adds nothing: skip its math
+        if (__ballot_sync(0xFFFFFFFFu, valid) == 0u) continue;   // same answer in every warp (s_pos is shared)
         float s = 0.0f;
         #pragma unroll
         for (int c = 0; c < 16; ++c) {
