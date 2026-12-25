@@ -11,8 +11,111 @@ format. The upstream base is recorded in every row.
 
 | Version | Date | Upstream base | Model(s) | Headline | Enhancements | Rig build / profile | Status |
 |---|---|---|---|---|---|---|---|
-| [v0.1.0](#v010) | 2026-12-25 | Strata v0.2.41 (`b931c306`) | NemoChonk-Nano-95B-A7B (Mistral 5 Nano) | Faster prompts (tiled expert + indexer kernels) and decode (draft-word list) | E-013 … E-015 | not built on the rig yet | candidate |
+| [v0.2.0](#v020) | 2026-12-25 | Strata v0.2.41 (`b931c306`) | NemoChonk-Nano-95B-A7B (Mistral 5 Nano) | Faster decode (W2 column layout, Q8_0 down projections) and long prompts (sampled top-k, sparse MQA, re-fitted pipe) | E-016 … E-020 | build-018 / profile-020 | candidate |
+| [v0.1.0](#v010) | 2026-12-25 | Strata v0.2.41 (`b931c306`) | NemoChonk-Nano-95B-A7B (Mistral 5 Nano) | Faster prompts (tiled expert + indexer kernels) and decode (draft-word list) | E-013 … E-015 | build-017 (built, not run live) | released |
 | [v0.0.1](#v001) | 2026-12-24 | Strata v0.2.41 (`b931c306`) | NemoChonk-Nano-95B-A7B (Mistral 5 Nano) | First release: 6-card P100 + V100 support for the nc engine | E-001 … E-012 | build-016 / profile-019 | **live** |
+
+---
+
+## v0.2.0
+
+*2026-12-25 · tag `manhattan-v0.2.0` · upstream base Strata v0.2.41 (`b931c306`) · released through `release/v0.2.0`*
+
+**Model:** NemoChonk-Nano-95B-A7B (Mistral 5 Nano), CHiPS-Abliterated **UD-Q4_K_XL** GGUF + `mmproj-BF16.gguf`
+(vision) + `mtp-…-Q8_0.gguf` (MTP drafter) + Mistral `tekken.json` tokenizer. Engine: `strata-nemochonk`
+(the `nc` engine in `engine/src/nemochonk/`). Upstream base unchanged: Strata v0.2.41.
+
+**Rig:** 4 × Tesla P100 (one 12 GB, three 16 GB) + 2 × Tesla V100-PCIE-16GB, CUDA 12.9, split `5,11,17,23,32`,
+all 14,848 experts in VRAM. Baseline: v0.1.0 (build-017). Candidate: build-018 / profile-020.
+
+### Enhancements
+
+| ID | Change | Area | Files | Measured effect | Switch |
+|---|---|---|---|---|---|
+| E-016 | Expert W2 column layout + relu² zero skip in decode/verify; MTP verify through the batched per-task kernels; W1 v2 loads before the x barrier | decode speed | `nc_kernels.cu`, `nc_kernels.cuh`, `nc_engine.cu`, `nc_unit_test.cpp` | CLI decode, MTP depth 2, temp 1.0: 76.00 → 91.78 tok/s (+20.8 %, n=4); drafter off: 70.19 → 73.17 (+4.2 %); 113k prefill −1.8 % (P100 MODE 2 tile loader) | on by default; `STRATA_NC_W2T=0`, `STRATA_NC_VERIFY_BATCHED=0` turn them off |
+| E-017 | Q8_0 down projections (dense FFN K 12,288 + shared expert K 4,096) through a column copy with relu² zero skip in decode/verify on sm < 80, built at load in leftover VRAM (0.05–0.14 GiB per card) | decode speed | `nc_kquant_kernels.cu`, `nc_kernels.cuh`, `nc_engine.cu`, `nc_unit_test.cpp` | On/off toggle: drafter off 74.43 → 75.62 tok/s (+1.6 %); MTP depth 2 94.04 → 99.95 tok/s (+6.3 %, acceptance-noisy, n=3); micro-bench P100 K12288 M1 203.2 → 44.7 µs | on by default; `STRATA_NC_Q8T=0` turns it off |
+| E-018 | Sampled-threshold DSA top-k for prefill and MTP verify; fallback to full radix | prompt speed | `nc_kernels.cu`, `nc_kernels.cuh`, `nc_unit_test.cpp` | 113k prefill toggle: 2,446.8 → 2,673.4 tok/s (+9.3 %) | on by default; `STRATA_NC_TOPK_SAMPLED=0` turns it off |
+| E-019 | Sparse MQA prefill attention with 16-key tiles for P100 / V100 | prompt speed | `nc_kernels.cu`, `nc_kernels.cuh`, `nc_unit_test.cpp` | 113k toggle: 2,534.1 → 2,673.4 tok/s (+5.5 %); micro-bench P100 19.17 → 10.90 ms | on by default; `STRATA_NC_MQA_LPK=0` turns it off |
+| E-020 | Prefill pipe chunk plan re-fitted for the tiled kernels: r 62 → 600, floor 512 → 256 | prompt speed | `nc_engine.cu` | At 703 / 2,048 / 7,210 / 28,302 tokens: 407 / 907 / 1,454 / 1,781 → 463 / 907 / 1,574 / 2,392 tok/s; 113k: r 350 gave 2,798–2,802 vs 2,673; r 600 at 113k: 2,797.9 tok/s | on by default; env `STRATA_PF_PIPE_R`, `STRATA_PF_PIPE_FLOOR` |
+
+### Ideas behind this release
+
+From [IDEAS.md](IDEAS.md): I-020 (expert W2 column layout, E-016), I-038 (Q8_0 down projections, E-017, new idea,
+ours), part 2 of I-001 (sampled top-k, E-018), I-016 (sparse MQA prefill attention, E-019) and I-039 (re-fitted pipe
+chunk plan, E-020, ours). Tried and dropped during v0.2.0: tiled experts only at ≥ 24 tokens per expert, multi-token
+direct-load Q8_0 GEMV without smem ring, and 4 split alternatives (none beats `5,11,17,23,32`).
+
+### Where each gain came from
+
+| Gain | Idea | Source repository |
+|---|---|---|
+| Writing speed | expert W2 column layout, relu² zero skip, batched verify (E-016) | Scream-P100 (Megla123, MIT), column-major DOWN with relu² skip (`k_exp_dnc`) |
+| Writing speed | Q8_0 down projections (E-017) | ours (new idea I-038) |
+| Reading speed at long prompts | sampled top-k (E-018) | Scream-P100 (Megla123, MIT), sampled top-k (`m5n_pf.cuh`); also in Strata-V100 (jmnargi, MIT), `qsa_select.cu` |
+| Reading speed at long prompts | sparse MQA prefill attention with 16-key tiles (E-019) | Scream-P100 (Megla123, MIT), `k_attn5` |
+| Reading speed and first token at 28k | prefill pipe chunk plan re-fitted (E-020) | ours (re-fitted) |
+
+### Files touched (v0.1.0 → v0.2.0)
+
+| File | Lines + / − | Enhancements |
+|---|---|---|
+| `engine/src/nemochonk/nc_engine.cu` | +86 / −11 | E-016, E-017, E-020 |
+| `engine/src/nemochonk/nc_kernels.cu` | +550 / −20 | E-016, E-018, E-019 |
+| `engine/src/nemochonk/nc_kernels.cuh` | +43 / −2 | E-016 … E-019 |
+| `engine/src/nemochonk/nc_kquant_kernels.cu` | +166 / −0 | E-017 |
+| `engine/src/nemochonk/nc_unit_test.cpp` | +466 / −0 | E-016 … E-019 (tests) |
+| docs (`MANHATTAN_VERSION`, `docs/manhattan/RELEASES.md`, `docs/manhattan/IDEAS.md`, `README.md`) | this release | — |
+
+### Measured (rig, 2026-12-25)
+
+Engine CLI, same session, `--mtp-draft-vocab` on both sides. Baseline = v0.1.0 (build-017); candidate = v0.2.0 (build-018).
+
+| Test | v0.1.0 | v0.2.0 candidate |
+|---|---|---|
+| Decode, MTP depth 2, temp 1.0 (n=4) | 81.52 tok/s | **92.39 tok/s** (+13.3 %) |
+| Decode, drafter off | 72.84 tok/s | **76.06 tok/s** (+4.4 %) |
+| Prefill, 703 tokens | 410 tok/s | **463 tok/s** |
+| Prefill, 7,210 tokens | 1,448 tok/s | **1,574 tok/s** |
+| Prefill, 28,302 tokens | 1,742 tok/s | **2,392 tok/s** (+37 %) |
+| Prefill, 113,112 tokens | 2,375 tok/s | **2,798 tok/s** (+17.8 %) |
+| TTFT, 703 tokens | 1.71 s | **1.52 s** |
+| TTFT, 28,302 tokens | 16.2 s | **11.8 s** |
+
+The v0.1.0 baseline had the luckier MTP acceptance (53 % vs 50 %).
+
+#### Server gate (HTTP, bench/bench.py, temp 1.0 / top_p 0.95, 256 out, same session: v0.0.1 live on :8091, then the v0.2.0 candidate on :18091 with `--mtp-draft-vocab`) — PASS
+
+TGS tok/s / PP tok/s / TTFT s:
+
+| Prompt | v0.0.1 live | v0.2.0 |
+|---|---|---|
+| 703 tokens (n=3) | 98.9 / 423.8 / 1.659 s | **107.3** / **473.9** / **1.483 s** |
+| 28,302 tokens (n=2) | 65.6 / 1,241.0 / 22.81 s | **83.2** / **2,114.0** / **13.39 s** |
+| 113,112 tokens (n=1) | 52.6 / 1,085.3 / 104.2 s | **83.5** / **2,315.4** / **48.85 s** |
+
+Change vs v0.0.1: 703 tokens TGS +8 % / PP +12 % / TTFT −11 %; 28,302 tokens TGS +27 % / PP +70 % / TTFT −41 %; 113,112 tokens TGS +59 % / PP ×2.13 / TTFT −53 %. TGS moves with MTP acceptance at temperature 1.0 (703: 74.8 % base vs 63.9 % candidate; 113k: 52.6 % vs 59.6 %), so the short-prompt TGS gain is understated and the 113k one overstated; the engine A/B above is the fair decode number.
+
+| Gates | Result |
+|---|---|
+| Smoke | text pass · picture pass |
+| 4-chat parking | 3 / 3 codes, restore 13.7–14.6 ms, evictions 0 |
+| Engine log | 0 errors; 14,848 / 14,848 experts in VRAM |
+
+### Tried and dropped
+
+| Change | Measured result | Decision |
+|---|---|---|
+| Tiled experts only at ≥ 24 tokens per expert | 703 tokens: 411 → 292 tok/s | dropped |
+| Multi-token direct-load Q8_0 GEMV without smem ring | P100 ±4 % | dropped |
+| Skip of empty attention tiles | no change | kept (harmless) |
+| Split sweep, 4 alternatives | none beats `5,11,17,23,32` | unchanged |
+
+### Known limits
+
+Greedy text can still flip at near-ties. The W2 column layout makes P100 prefill W2 tiles ~1 % slower. The engine
+still runs one chat at a time (parallel 1).
+
+---
 
 ---
 

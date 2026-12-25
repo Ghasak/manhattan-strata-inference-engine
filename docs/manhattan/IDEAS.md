@@ -9,15 +9,11 @@ Status: **open** (not started) · **active** (a feature branch exists) · **done
 
 | ID | Idea | Area | Why (evidence) | Expected gain | Files likely touched | Status |
 |---|---|---|---|---|---|---|
-| I-001 | DSA indexer + top-k for long prompts: thread-per-key scorer (T3), tiled scorer (T5), sampled-threshold top-k, multi-block histogram select for prefill tokens | prompt speed | 113k prompt 988 tok/s vs 1,605 on the previous engine (MEASURED); the indexer scans every earlier key per token; T3 3.5× same bits, T5 1.6× at 230k, sampled top-k 5–6× (CLAIMED) | long-prompt PP toward the 28k level | `nc_engine.cu` (DSA mixer), `nc_kernels.cu` | active (part 1 done in v0.1.0: tiled prefill scorer, 113k PP +14 %; part 2 (top-k select, sampled threshold) open) |
 | I-002 | V100 tensor-core kernels for the MXFP4 verify experts (T = 2…6): WMMA FP16 grouped kernel on sm_70 (QPN2 mma.m8n8k4 alternative) (changes output; opt-in) | decode speed | the MTP verify step costs ~1.7–2 × a normal step | +5–10 % TGS with MTP | `nc_kernels.cu` | open |
 | I-004 | CUDA graphs for the 8 DSA blocks | decode speed | DSA blocks run eagerly because their kernels take the position as an argument | +1–3 % TGS | `nc_engine.cu`, `nc_kernels.cu` | open |
-| I-005 | Better stage balance in prefill | prompt speed | the two busiest P100 stages take ~21 s of a 28k prefill, the V100s ~10 s (they wait); V100s have ~1.2 GiB free | +5–15 % PP if VRAM allows | `--split-blocks`, placement in `nc_engine.cu` | open |
 | I-007 | Take in upstream Strata releases after v0.2.41 | maintenance | upstream moves fast; fixes and new models | — | merge of an upstream tag (MAINTAINING.md §3) | open |
-| I-016 | DSA attention over the indexer list as tiled products for prefill (k_attn5) | prompt speed | Prefill DSA blocks run k_mqa_attn_mqa16 (no TC below sm_80); their tiled kernel 36.2 → 9.3 ms per 2,048-token chunk, FP32, "as exact" (CLAIMED) | +5–15 % PP at ≥28k, mostly at 113k (INFERRED; effort M) | `nc_kernels.cu` (k_mqa_attn_mqa16), `nc_engine.cu` | open |
 | I-018 | Deterministic pick sum + verify-window tiles + graph-internal hits | decode speed | Removes the atomicAdd nondeterminism (known limit); verify T=3 costs ~1.7–2× a T=1 step (MEASURED) vs their 1.3–1.95× (CLAIMED) | +4–8 % TGS with MTP on, +0 without (INFERRED; effort M) | `nc_kernels.cu`, `nc_engine.cu` (decode-fast groups) | open |
 | I-019 | LUT-free MXFP4 decode (nib8_f32) + x-in-register expert kernels | decode speed | MEASURED (micro-bench, P100, 10 picks): Scream-P100's x-in-register shape was 0.53–0.66× (slower) than our v2 kernels; our same-bits variants were ×1.03–1.11 (W1 more rows per CTA, W2 x in registers 4 rows a warp); LUT-free decode not tested | ≈ +1–2 % TGS (INFERRED) | `nc_kernels.cu` | open |
-| I-020 | Column-major DOWN with relu² zero-skip in decode | decode speed | 86 % of relu² units are 0; their DOWN 33.6 → 17.1 µs per token's 10 experts, same bits (CLAIMED); MXFP4 experts ~45–48 % of P100 peak BW (MEASURED) | +4–8 % TGS (INFERRED; effort M–L) | `nc_engine.cu` (expert loader), `nc_kernels.cu` (W2) | open |
 | I-021 | Conversation-lookup drafts with a measured cost gate; MTP-head trade study | decode speed | Their MTP head lost to prompt lookup (86 → 107 tok/s, CLAIMED); our MTP depth 2 ≈ depth 1 (MEASURED) | +2–10 % on edits, 0–2 % fresh (INFERRED; effort M) | `nc_engine.cu`, `spec/` drafter wiring | open |
 | I-022 | Launch-count reduction / fusion in the decode chain | decode speed | Fork per-launch cost model t = 4.1 µs + bytes/560 GB/s; ~20 small kernels per block (MEASURED); measure with nsys first | +1–3 % TGS (INFERRED; effort M) | `nc_kernels.cu`, `nc_engine.cu` | open |
 | I-023 | Register prefetch / chunk lookahead for MQA decode attention on Volta | decode speed | Fork PA_V70_PREFETCH: attention kernel 8–10 % faster at 2K–32K, whole model ~0 (CLAIMED) | +0–1 % TGS (INFERRED; effort S) | `nc_kernels.cu` (k_mqa_attn_mqa16) | open |
@@ -45,6 +41,11 @@ Status: **open** (not started) · **active** (a feature branch exists) · **done
 
 | ID | Idea | Release | Result |
 |---|---|---|---|
+| I-020 | Column-major expert DOWN with relu² zero skip in decode / verify; MTP verify through the batched kernels | v0.2.0 (E-016), 2026-12-25 | decode MTP depth 2 temp 1.0 76.00 → **91.78 tok/s (+20.8 %)**, drafter off 70.19 → 73.17 (+4.2 %), n=4; 113k prefill −1.8 % |
+| I-038 | Q8_0 down projections (dense FFN, shared expert) via a column copy with relu² zero skip (new idea, ours) | v0.2.0 (E-017), 2026-12-25 | on/off: drafter off +1.6 %, MTP depth 2 +6.3 % (n=3, acceptance-noisy); P100 K 12,288 M 1 203 → 45 µs |
+| I-001 | DSA indexer + top-k for long prompts: part 1 tiled scorer (v0.1.0), part 2 sampled-threshold top-k | v0.1.0 (E-015) + v0.2.0 (E-018), 2026-12-25 | part 1: 113k PP +14 %; part 2: 113k PP 2,446.8 → **2,673.4 tok/s (+9.3 %)** |
+| I-016 | Sparse MQA prefill attention with 16-key tiles (P100 / V100) | v0.2.0 (E-019), 2026-12-25 | 113k PP 2,534.1 → **2,673.4 tok/s (+5.5 %)**; kernel 19.17 → 10.90 ms |
+| I-039 | Prefill pipe chunk plan re-fitted for the tiled kernels: r 62 → 600, floor 512 → 256 (ours) | v0.2.0 (E-020), 2026-12-25 | 703 / 7,210 / 28,302 / 113,112 tokens: 407 / 1,454 / 1,781 / 2,673 → **463 / 1,574 / 2,392 / 2,798 tok/s** |
 | I-006 | Faster P100 MXFP4 prefill expert kernel: tiled fp32 grouped kernel | v0.1.0 (E-014), 2026-12-25 | PP 7,210 / 28,302 / 113,112 tokens: 1,092.9 / 1,243.2 / 1,138.2 → **1,441.3 / 1,490.7 / 1,573.1 tok/s (+31.9 / +19.9 / +38.2 %)**; micro-bench ×3.86 on P100, ×2.08 on V100; decode unchanged |
 | I-015 | MTP draft head over a measured token list (`--mtp-draft-vocab PATH`) | v0.1.0 (E-013), 2026-12-25 | +8.4 % TGS (MTP depth 2, temp 1.0: 73.70 → 79.87 tok/s median, n=4; 32,768 ids cover 99.81 %); drafter off and PP unchanged |
 | I-101 | Pipelined prefill across the six cards | v0.0.1 (E-004, E-005) | 28k: 323 → 928 tok/s |
@@ -66,6 +67,9 @@ Status: **open** (not started) · **active** (a feature branch exists) · **done
 | I-014 | KV cache `q8_0` / `q4_0` | slower than `bf16` on these cards | 2026-12-24 |
 | I-003 | Cheaper output head on the last V100 | output.weight is already Q8_0 (855.6 MB); its 0.99 ms per token is ≈ 96 % of the V100's bandwidth, so a Q8_0 repack gains nothing; the MTP draft heads are already cut by I-015 | 2026-12-24 |
 | I-017 | Host CPU clock + token table in RAM | the host governor is already `performance` with cores at 3,500 MHz; the token table is already read into host RAM at load (`nc_engine.cu:3950`) | 2026-12-24 |
+| I-040 | Tiled prefill experts only at ≥ 24 tokens per expert (short prompts) | 703 tokens 411 → 292 tok/s, 7,210 1,454 → 899: the tiles win even at a few tokens per expert | 2026-12-25 |
+| I-041 | Multi-token (MTP verify) Q8_0 GEMV with direct loads, no shared-memory ring | P100 ×0.96–1.04 vs the ring kernel on the big shapes (×1.15 only on small K 1,536 shapes): no gain | 2026-12-25 |
+| I-005 | Better prefill stage balance by moving blocks (`--split-blocks`) | 4 one-block moves: none beats `5,11,17,23,32` at both 7k and 28k (best +2.2 % at 28k but −5.3 % at 7k); the slowest stage holds two DSA blocks | 2026-12-25 |
 
 ## Idea sources and credits
 
