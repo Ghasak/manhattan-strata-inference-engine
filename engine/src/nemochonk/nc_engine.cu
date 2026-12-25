@@ -3477,16 +3477,26 @@ struct NcEngine::Impl {
 // --prefill-pipe chunk plan, ported from the main engine's Prefill::pipeline_chunk (v0.2.23 prefill.cpp:3598-3677):
 // a stage-chunk costs b + a*C, so k chunks of C tokens over S stages take about (k + S - 1)(b + a*C) = a * [k*r + n +
 // (S - 1)(r + C)] with r = b/a. Tries every chunk count from the fewest the buffers allow, each chunk on the 256-token
-// grid and at least 512, and keeps the cheapest chunk only when it beats the buffers' chunk by 3%. r was fitted on the
-// 6-card rig (chunk A/B of the pipelined prefill at 7,210 / 28,302 tokens): b ~ 41 ms per stage-chunk, a ~ 0.67
-// ms/token -> r ~ 62 tokens. STRATA_PF_PIPE_R overrides r (0: no plan, the buffers' chunk).
+// grid and at least the floor, and keeps the cheapest chunk only when it beats the buffers' chunk by 3%. r was first fitted
+// on the 6-card rig at 62 tokens (v0.0.1 kernels). Re-fitted 2026-12-25 for the tiled prefill kernels (I-006, I-016, I-001,
+// which cost more per chunk and less per token): r sweep 62 / 120 / 200 / 350 / 600 / 1000 / 2000 x floor 256 / 512 at
+// 703 / 2,048 / 7,210 / 28,302 / 113,112 tokens -> r = 600, floor 256 (28k 1,781 -> 2,392 tok/s, 703 407 -> 463).
+// STRATA_PF_PIPE_R overrides r (0: no plan, the buffers' chunk); STRATA_PF_PIPE_FLOOR the floor.
 static int64_t nc_pipe_ratio() {
     static const int64_t r = [] {
         const char* e = std::getenv("STRATA_PF_PIPE_R");
         if (e != nullptr && e[0] != '\0') return (int64_t)std::atoll(e);
-        return (int64_t)62;
+        return (int64_t)600;
     }();
     return r;
+}
+static int64_t nc_pipe_floor() {   // smallest pipe chunk (the main engine's STRATA_PREFILL_PIPE_FLOOR); env STRATA_PF_PIPE_FLOOR
+    static const int64_t f = [] {
+        const char* e = std::getenv("STRATA_PF_PIPE_FLOOR");
+        const long long v = (e != nullptr && e[0] != '\0') ? std::atoll(e) : 256;
+        return (int64_t)std::max(64LL, v);
+    }();
+    return f;
 }
 static int nc_pipe_chunk(int64_t n, int cap, int stages) {
     if (stages < 2 || n <= 0 || cap <= 0) return cap;
@@ -3499,7 +3509,7 @@ static int nc_pipe_chunk(int64_t n, int cap, int stages) {
     const int64_t today = std::min<int64_t>(n, cap);
     const int64_t today_cost = cost(today);
     const int64_t k_min = (n + cap - 1) / cap;
-    const int64_t lo = 512;   // the main engine's STRATA_PREFILL_PIPE_FLOOR default
+    const int64_t lo = nc_pipe_floor();   // 256 (the main engine's STRATA_PREFILL_PIPE_FLOOR default is 512)
     const int64_t k_max = std::max<int64_t>(k_min, std::min<int64_t>(64, (n + lo - 1) / lo));
     int64_t best = today, best_cost = today_cost;
     for (int64_t k = k_min; k <= k_max; ++k) {
