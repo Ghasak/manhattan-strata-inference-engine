@@ -14,6 +14,7 @@
 #include <cstdio>
 #include <cstring>
 #include <string>
+#include <chrono>
 #include <thread>
 #include <vector>
 
@@ -215,6 +216,12 @@ public:
                     std::vector<uint16_t>& out_bf16, int& out_tokens, std::string& err) const {
         if (!loaded_) { err = "mmproj encoder not loaded"; return false; }
         if (!rgb || src_w <= 0 || src_h <= 0) { err = "invalid RGB image"; return false; }
+        // FIX-01 phase timers (printed with the [mmproj] line): prep, read+convert weights, H2D, GEMM+D2H, attention, CPU
+        double tm[6] = {0, 0, 0, 0, 0, 0};
+        auto now = [] { return std::chrono::steady_clock::now(); };
+        auto since = [](std::chrono::steady_clock::time_point a) {
+            return std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - a).count(); };
+        const auto t_all = now();
 
         const int unit = cfg_.patch_size * cfg_.spatial_merge_size;
         // Image preparation as the Pixtral preprocessor config describes it (bicubic): cap the longest edge at image_size,
@@ -261,6 +268,7 @@ public:
             }
         });
 
+        tm[0] += since(t_all);
         const int ps = cfg_.patch_size;
         const int nh = dst_h / ps;
         const int nw = dst_w / ps;
@@ -326,6 +334,7 @@ public:
                 return false;
             }
             float alpha = 1.0f, beta = 0.0f;
+            const auto tl = now();
             if (use_bf16_tc && !force_f32) {
                 std::vector<uint16_t> wb(w_elems), ab((size_t)rows * in_d), bb((size_t)rows * out_d);
                 for (size_t i = 0; i < w_elems; ++i) wb[i] = nc_dq::f32_to_bf16_rn(wptr[i]);
@@ -348,6 +357,8 @@ public:
             } else {
                 cudaMemcpy(d_w, wptr, w_elems * 4, cudaMemcpyHostToDevice);
                 cudaMemcpy(d_a, in.data(), (size_t)rows * in_d * 4, cudaMemcpyHostToDevice);
+                tm[2] += since(tl);
+                const auto tg = now();
                 cublasStatus_t st = cublasGemmEx(cublas, CUBLAS_OP_T, CUBLAS_OP_N,
                                                  out_d, rows, in_d, &alpha,
                                                  d_w, CUDA_R_32F, in_d,
@@ -357,13 +368,16 @@ public:
                 if (st != CUBLAS_STATUS_SUCCESS) { err = "mmproj cublasGemmEx(F32) failed"; return false; }
                 out.resize((size_t)rows * out_d);
                 cudaMemcpy(out.data(), d_b, out.size() * 4, cudaMemcpyDeviceToHost);
+                tm[3] += since(tg);
             }
             return true;
         };
         auto gpu_linear = [&](const std::string& tname, const std::vector<float>& in, int rows, int in_d, int out_d,
                               std::vector<float>& out) -> bool {
             std::vector<float> wf;
+            const auto tr = now();
             if (!gguf_.read_tensor_f32(tname, wf, err)) return false;
+            tm[1] += since(tr);
             return gpu_linear_w(wf.data(), wf.size(), tname.c_str(), in, rows, in_d, out_d, out, false);
         };
 
@@ -405,6 +419,7 @@ public:
             apply_2d_rope(k.data(), N, n_heads, hd, rope_cos.data(), rope_sin.data());
 
             // Bidirectional multi-head attention on GPU (per-head cublasGemmEx + CUDA softmax)
+            const auto ta = now();
             const float inv_sqrt_d = 1.0f / std::sqrt((float)hd);
             std::vector<float> qh((size_t)N * H), kh((size_t)N * H), vh((size_t)N * H), oh((size_t)N * H);
             par_for((size_t)N, [&](size_t i) {
@@ -450,6 +465,7 @@ public:
                              CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT);
             }
             cudaMemcpy(oh.data(), d_oh, oh.size() * sizeof(float), cudaMemcpyDeviceToHost);
+            tm[4] += since(ta);
             par_for((size_t)N, [&](size_t i) {
                 for (int h = 0; h < n_heads; ++h)
                     std::memcpy(&attn_out[((size_t)i * n_heads + h) * hd], &oh[((size_t)h * N + i) * hd], (size_t)hd * sizeof(float));
@@ -527,8 +543,12 @@ public:
                     if (!std::isfinite(v_i)) nans++;
                     else sum2 += (double)v_i * v_i;
                 }
-                std::fprintf(stderr, "[mmproj] %dx%d -> %dx%d patches -> %d vision tokens (rms=%.4f, nans=%d)\n",
-                             dst_w, dst_h, nw, nh, out_tokens, std::sqrt(sum2 / std::max<size_t>(1, p2.size())), nans);
+                const double total = since(t_all);
+                tm[5] = total - tm[0] - tm[1] - tm[2] - tm[3] - tm[4];
+                std::fprintf(stderr, "[mmproj] %dx%d -> %dx%d patches -> %d vision tokens (rms=%.4f, nans=%d) in %.0f ms "
+                             "(prep %.0f, weights %.0f, h2d %.0f, gemm+d2h %.0f, attention %.0f, other %.0f)\n",
+                             dst_w, dst_h, nw, nh, out_tokens, std::sqrt(sum2 / std::max<size_t>(1, p2.size())), nans,
+                             total, tm[0], tm[1], tm[2], tm[3], tm[4], tm[5]);
             }
         }
 
