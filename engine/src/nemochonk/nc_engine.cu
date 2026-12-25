@@ -160,6 +160,7 @@ struct MoeLayerWeights {
     std::string ckpt_prefix;
     std::vector<HostExpertSlice> slices; // size 512
     bool pinned_mxfp4_no_host = false;
+    bool w2t = false;   // I-020: routed W2 stored in column layout (all routed experts in this card's VRAM; see nc_kernels.cuh)
 
     // GPU VRAM resident pool for MXFP4 or K-quant experts (each slot = m.eb.total() bytes)
     uint8_t* d_expert_pool = nullptr;
@@ -376,6 +377,7 @@ struct GpuCtx {
     float*         d_latent_accum = nullptr;
     float*         d_latent_cpu_in = nullptr;
     __nv_bfloat16* d_latent_normed = nullptr;
+    float* d_w2t_part = nullptr;   // I-020 scratch: NC_W2T_PART_ROWS x latent floats (column-layout W2 partial sums)
     __nv_bfloat16* d_moe_inter = nullptr;
 
     const uint8_t** d_w1_ptrs = nullptr;
@@ -2235,6 +2237,9 @@ struct NcEngine::Impl {
                                             dst + m.eb.w1_packed + m.eb.w1_scale,
                                             dst + m.eb.w1_packed + m.eb.w1_scale + m.eb.w2_packed,
                                             cfg.expert_latent_dim, cfg.expert_hidden_dim);
+            if (m.w2t) nc_mxfp4_w2_to_colmajor(dst + m.eb.w1_packed + m.eb.w1_scale,
+                                               dst + m.eb.w1_packed + m.eb.w1_scale + m.eb.w2_packed,
+                                               cfg.expert_latent_dim, cfg.expert_hidden_dim);
             return true;
         }
     }
@@ -2262,6 +2267,11 @@ struct NcEngine::Impl {
         const bool skip_host_for_vram = (g.elastic_exp_vmm.chunks() == 0) &&
             ((m.vram_slots + m.peer_vram_slots >= E) || (promote_thresh <= 0));
         m.pinned_mxfp4_no_host = skip_host_for_vram;
+        // I-020: W2 in column layout only when nothing but this card's W2 kernels reads it: every routed expert in VRAM
+        // here (no host arena, CPU, cold, LRU or peer copy), no elastic pool, a non-tensor-core card, and the scratch.
+        m.w2t = !m.is_kquant && g.d_w2t_part != nullptr && m.vram_slots >= E && m.peer_vram_slots == 0 &&
+                g.elastic_exp_vmm.chunks() == 0 && !nc_tc_ok(g.sm_version) &&
+                cfg.expert_latent_dim == 768 && (cfg.expert_hidden_dim % 1024) == 0;
 
         std::vector<bool> in_vram((size_t)E, false);
         std::vector<bool> in_peer((size_t)E, false);
@@ -2657,7 +2667,7 @@ struct NcEngine::Impl {
         }
         cudaMemsetAsync(g.d_latent_accum, 0, (size_t)T * L * sizeof(float), g.stream);
         if (fast_dev) {
-            if (T == 1 || m.is_kquant) {
+            if (T == 1 || m.is_kquant || nc_verify_batched()) {
                 // one task per (token, top-k slot); the expert slot comes from the device slot map.
                 nc_moe_build_tasks_dev(d_tids, m.d_expert_to_slot, m.d_expert_pool, E,
                                        m.eb.total(), m.eb.w1_packed, m.eb.w1_scale, m.eb.w2_packed,
@@ -3173,14 +3183,18 @@ struct NcEngine::Impl {
                     g.d_moe_inter, g.d_moe_lat_q8, g.d_moe_inter_q8, g.d_latent_accum,
                     T * cfg.num_experts_per_tok, L, I, cfg.clamp_scale, g.stream,
                     (T <= 6) ? g.d_moe_lat_q8 : nullptr);
-            } else if (T == 1) {
+            } else if (T == 1 || nc_verify_batched()) {
+                // verify (T > 1) too: one task per (token, pick) through the batched kernels (I-020 round: per task they are
+                // faster than the 8-token grouped kernels on P100 / V100; an expert two draft tokens share is read twice)
                 nc_mxfp4_experts_gpu_batched(g.d_latent_in, g.d_fast_w1, g.d_fast_s1, g.d_fast_w2, g.d_fast_s2,
                     g.d_fast_tok, g.d_topk_wts, g.d_moe_inter, g.d_latent_accum,
-                    T * cfg.num_experts_per_tok, L, I, cfg.clamp_scale, g.stream);
+                    T * cfg.num_experts_per_tok, L, I, cfg.clamp_scale, g.stream,
+                    m.w2t, g.d_w2t_part, NC_W2T_PART_ROWS);
             } else {
                 nc_mxfp4_experts_gpu_grouped(g.d_latent_in, g.d_fast_groups, T * cfg.num_experts_per_tok,
                     g.d_fast_gtok, g.d_fast_gwt, g.d_moe_inter, g.d_latent_accum,
-                    L, I, cfg.clamp_scale, g.stream, false);
+                    L, I, cfg.clamp_scale, g.stream, false, false,
+                    m.w2t, g.d_w2t_part, NC_W2T_PART_ROWS, 8 * T * cfg.num_experts_per_tok);   // group slot i: tok slots i*8 ..
             }
             uint8_t* lat_q8 = (T <= 6 && nc_qtype_is_kquant(m.up_proj.qtype)) ? g.d_act_q8 : nullptr;
             nc_rmsnorm_f32_to_bf16(g.d_latent_accum, m.latent_norm, g.d_latent_normed, T, L, cfg.norm_eps, g.stream, lat_q8);
@@ -3220,7 +3234,8 @@ struct NcEngine::Impl {
                 nc_mxfp4_experts_gpu_batched(
                     g.d_latent_in, dp_w1, dp_s1, dp_w2, dp_s2,
                     dp_tk, dp_wt, g.d_moe_inter, g.d_latent_accum,
-                    plan.n_gpu_tasks, L, I, cfg.clamp_scale, g.stream);
+                    plan.n_gpu_tasks, L, I, cfg.clamp_scale, g.stream,
+                    m.w2t, g.d_w2t_part, NC_W2T_PART_ROWS);
             } else {
                 const bool mx = !m.slices.empty() && m.slices[0].fmt == ExpertFmt::MXFP4;
                 nc_mxfp4_experts_gpu_grouped(
@@ -3228,7 +3243,8 @@ struct NcEngine::Impl {
                     dg_toks, dg_wts, g.d_moe_inter, g.d_latent_accum,
                     L, I, cfg.clamp_scale, g.stream,
                     (T >= 32 && nc_tc_ok(g.sm_version) && mx),
-                    (T >= 32 && !nc_tc_ok(g.sm_version) && nc_mxfp4_tile_enabled() && mx));   // = tile_gpu of the plan
+                    (T >= 32 && !nc_tc_ok(g.sm_version) && nc_mxfp4_tile_enabled() && mx),   // = tile_gpu of the plan
+                    m.w2t, g.d_w2t_part, NC_W2T_PART_ROWS, plan.n_gpu_tasks);
             }
         }
 
@@ -4099,6 +4115,8 @@ bool NcEngine::load(const NcEngineOpts& opts, std::string& err) {
         if (!(g.d_latent_cpu_in = g.dev_alloc<float>((size_t)Tmax * L, err))) return false;
         if (!(g.d_latent_normed = g.dev_alloc<__nv_bfloat16>((size_t)Tmax * L, err))) return false;
         if (!(g.d_moe_inter     = g.dev_alloc<__nv_bfloat16>((size_t)Tmax * K * I, err))) return false;
+        if (nc_w2t_enabled() && !nc_tc_ok(g.sm_version) && L == 768 && (I % 1024) == 0 &&
+            !(g.d_w2t_part = g.dev_alloc<float>((size_t)NC_W2T_PART_ROWS * L, err))) return false;
 
         if (!(g.d_w1_ptrs  = g.dev_alloc<const uint8_t*>((size_t)Tmax * K, err))) return false;
         if (!(g.d_s1_ptrs  = g.dev_alloc<const uint8_t*>((size_t)Tmax * K, err))) return false;
