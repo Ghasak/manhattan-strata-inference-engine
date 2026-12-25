@@ -831,6 +831,16 @@ __device__ __forceinline__ uint4 nc_ld_cs_u4(const uint4* src) {
 #endif
 }
 
+__device__ __forceinline__ uint32_t nc_ld_cs_u32(const uint32_t* src) {
+#if !defined(STRATA_USE_HIP) && defined(__CUDA_ARCH__)
+    uint32_t z;
+    asm("ld.global.cs.u32 %0,[%1];" : "=r"(z) : "l"(src));
+    return z;
+#else
+    return __ldg(src);
+#endif
+}
+
 template <typename OutT>
 __global__ void __launch_bounds__(128, 4)
 k_bf16_gemv_m1(const __nv_bfloat16* __restrict__ A,
@@ -4319,6 +4329,21 @@ __global__ void __launch_bounds__(128, 4) k_mxfp4_w1_act_batched_v2(
     const int sub_wid  = threadIdx.x >> 3;
     const int sub_lane = threadIdx.x & 7;
     const int tok = tok_idx[task_i];
+    // I-020 round: the weight words do not depend on x, so they are requested BEFORE the x staging and its barrier (one
+    // memory round trip per block instead of two; same values, same math). Rows past inter_dim load the last row.
+    const int row = blockIdx.x * 16 + sub_wid;
+    const int lrow = min(row, inter_dim - 1);
+    const int n_blocks = latent_dim >> 5;
+    const uint4* wp = reinterpret_cast<const uint4*>(w1_ptrs[task_i] + (int64_t)lrow * (latent_dim >> 1));
+    const uint8_t* sp = s1_ptrs[task_i] + (int64_t)lrow * n_blocks;
+    uint4 wv[NBL];
+    uint8_t sb[NBL];
+    #pragma unroll
+    for (int i = 0; i < NBL; ++i) {
+        const int blk = sub_lane + 8 * i;
+        wv[i] = nc_ld_cs_u4(wp + blk);
+        sb[i] = __ldg(sp + blk);
+    }
     {
         const uint2* xg = reinterpret_cast<const uint2*>(latent_in + (int64_t)tok * latent_dim);
         for (int n = threadIdx.x; n < (latent_dim >> 2); n += 128) {
@@ -4330,19 +4355,10 @@ __global__ void __launch_bounds__(128, 4) k_mxfp4_w1_act_batched_v2(
         }
     }
     __syncthreads();
-    const int row = blockIdx.x * 16 + sub_wid;
     if (row >= inter_dim) return;
-    const int n_blocks = latent_dim >> 5;
-    const uint4* wp = reinterpret_cast<const uint4*>(w1_ptrs[task_i] + (int64_t)row * (latent_dim >> 1));
-    const uint8_t* sp = s1_ptrs[task_i] + (int64_t)row * n_blocks;
-    uint4 wv[NBL];
     float sc[NBL];
     #pragma unroll
-    for (int i = 0; i < NBL; ++i) {
-        const int blk = sub_lane + 8 * i;
-        wv[i] = nc_ld_cs_u4(wp + blk);
-        sc[i] = 0.5f * d_e8m0_to_f32(__ldg(sp + blk));
-    }
+    for (int i = 0; i < NBL; ++i) sc[i] = 0.5f * d_e8m0_to_f32(sb[i]);
     float acc = 0.0f;
     #pragma unroll
     for (int i = 0; i < NBL; ++i) {
@@ -4427,6 +4443,10 @@ __global__ void __launch_bounds__(128) k_mxfp4_w2_accum_batched_v2(
     }
 }
 
+static void nc_w2t_down_batched(const __nv_bfloat16* inter, const uint8_t* const* w2, const uint8_t* const* s2,
+                                const int32_t* tok, const float* wts, float* accum, int n_tasks, int L, int I,
+                                float* part, int cap, cudaStream_t st);   // I-020, defined after the tiled kernels
+
 void nc_mxfp4_experts_gpu_batched(
     const __nv_bfloat16* latent_in,
     const uint8_t* const* d_w1_ptrs, const uint8_t* const* d_s1_ptrs,
@@ -4434,7 +4454,7 @@ void nc_mxfp4_experts_gpu_batched(
     const int32_t* d_tok_idx, const float* d_weights,
     __nv_bfloat16* inter_scratch, float* latent_accum,
     int n_tasks, int latent_dim, int inter_dim, float clamp_scale,
-    cudaStream_t stream) {
+    cudaStream_t stream, bool w2t, float* w2t_part, int w2t_cap) {
     if (n_tasks <= 0) return;
     // Lead patch 0008: the v2 kernels (fp32 activations in smem for W1, 2 rows per warp for W2, all of a lane's loads issued
     // before the math) for this model's shape (latent 768, inter 4096). W1 output is bit-identical to the v1 kernel and W2 keeps
@@ -4456,7 +4476,10 @@ void nc_mxfp4_experts_gpu_batched(
             inter_dim, latent_dim, clamp_scale, 1.0f / clamp_scale);
     }
 
-    if (w2_v2) {
+    if (w2t) {   // I-020: W2 in column layout (the engine sets it only for latent 768, inter % 1024 == 0, scratch present)
+        nc_w2t_down_batched(inter_scratch, d_w2_ptrs, d_s2_ptrs, d_tok_idx, d_weights, latent_accum, n_tasks,
+                            latent_dim, inter_dim, w2t_part, w2t_cap, stream);
+    } else if (w2_v2) {
         dim3 g2((latent_dim + 7) / 8, n_tasks);
         k_mxfp4_w2_accum_batched_v2<2, 4><<<g2, 128, 0, stream>>>(
             inter_scratch, d_w2_ptrs, d_s2_ptrs, d_tok_idx, d_weights, latent_accum,
@@ -5148,7 +5171,8 @@ __global__ void __launch_bounds__(64, 8) k_mxfp4_w2_tc_grouped(
 // 8-token kernels (last bits; after relu^2 at most one bf16 step of the clamped value). Micro-bench (CT104, 4096-token chunk,
 // 10 picks over 512 experts): P100 416.8 -> 107.9 ms (x3.86, 13 % -> 51 % of fp32 peak), V100 x2.08.
 // MODE 0 = W1: x = latent_in[token id], out = bf16 relu^2 into inter_out[slot]. MODE 1 = W2: x = inter_in[slot],
-// out = atomicAdd(latent_accum[token id], acc * weight[slot]) (as the 8-token kernel).
+// out = atomicAdd(latent_accum[token id], acc * weight[slot]) (as the 8-token kernel). MODE 2 = MODE 1 with W2 in the column
+// layout (I-020): a thread loads 8 rows of one column (one word) and their 8 block scales; same decoded values in smem.
 __device__ __forceinline__ void nc_mxfp4_word8_f32(uint32_t p, float sc_half, float (&w)[8]) {
 #if !defined(STRATA_USE_HIP) && defined(__CUDA_ARCH__)
     const uint32_t k0 = p & 0x7777u;
@@ -5198,13 +5222,22 @@ __global__ void __launch_bounds__(256) k_mxfp4_tile_grouped(
     const uint8_t* wsc = (MODE == 0) ? grp.w1_scale  : grp.w2_scale;
     const uint32_t* wsrc = reinterpret_cast<const uint32_t*>(wq + (size_t)wrow * (size_t)(K >> 1)) + lu;
     const uint8_t* ssrc = wsc + (size_t)wrow * (size_t)nb;
+    // MODE 2 loader: tc = column in the step (0..31), tq = word (rows row0 + 8*tq .. +7); needs N % 64 == 0 (checked by the host)
+    const int tc = tid >> 3, tq = tid & 7;
+    const uint32_t* wsrc2 = reinterpret_cast<const uint32_t*>(wq + (size_t)tc * (size_t)(N >> 1)) + (row0 >> 3) + tq;
+    const uint2* ssrc2 = reinterpret_cast<const uint2*>(wsc + row0 + 8 * tq);
     const bool xon = lr < cnt;
     const size_t xrow = (MODE == 0) ? (size_t)s_tok[lr] : (size_t)(grp.tok_offset + lr);
     const uint4* xsrc = reinterpret_cast<const uint4*>(x_in + xrow * (size_t)K) + lu;
-    uint32_t pw = 0; uint8_t ps = 0; uint4 px = make_uint4(0, 0, 0, 0);
+    uint32_t pw = 0; uint8_t ps = 0; uint2 ps2 = make_uint2(0, 0); uint4 px = make_uint4(0, 0, 0, 0);
     auto gload = [&](int kb) {
-        pw = __ldg(wsrc + kb * 4);
-        ps = __ldg(ssrc + kb);
+        if (MODE == 2) {
+            pw  = __ldg(wsrc2 + (size_t)kb * 32 * (size_t)(N >> 3));   // column kb*32 + tc
+            ps2 = __ldg(ssrc2 + (size_t)kb * (size_t)(N >> 3));        // block kb, 8 rows
+        } else {
+            pw = __ldg(wsrc + kb * 4);
+            ps = __ldg(ssrc + kb);
+        }
         px = xon ? __ldg(xsrc + kb * 4) : make_uint4(0, 0, 0, 0);
     };
     const int ty = tid >> 4, tx = tid & 15;   // math: tokens 4*ty .. +3, rows 4*tx .. +3
@@ -5218,9 +5251,18 @@ __global__ void __launch_bounds__(256) k_mxfp4_tile_grouped(
         __syncthreads();   // the previous step's math is done with Xs / Ws
         {
             float w[8];
-            nc_mxfp4_word8_f32(pw, 0.5f * d_e8m0_to_f32(ps), w);
-            #pragma unroll
-            for (int i = 0; i < 8; ++i) Ws[(lu * 8 + i) * LDW + lr] = w[i];
+            if (MODE == 2) {
+                nc_mxfp4_word8_f32(pw, 1.0f, w);   // x 1.0f and then x the row's power-of-two scale: the same exact values
+                const uint32_t sb[2] = {ps2.x, ps2.y};
+                #pragma unroll
+                for (int i = 0; i < 8; ++i) w[i] *= 0.5f * d_e8m0_to_f32((uint8_t)(sb[i >> 2] >> (8 * (i & 3))));
+                *reinterpret_cast<float4*>(&Ws[tc * LDW + 8 * tq])     = make_float4(w[0], w[1], w[2], w[3]);
+                *reinterpret_cast<float4*>(&Ws[tc * LDW + 8 * tq + 4]) = make_float4(w[4], w[5], w[6], w[7]);
+            } else {
+                nc_mxfp4_word8_f32(pw, 0.5f * d_e8m0_to_f32(ps), w);
+                #pragma unroll
+                for (int i = 0; i < 8; ++i) Ws[(lu * 8 + i) * LDW + lr] = w[i];
+            }
             const uint32_t xw[4] = {px.x, px.y, px.z, px.w};
             #pragma unroll
             for (int i = 0; i < 4; ++i) {
@@ -5263,17 +5305,241 @@ bool nc_mxfp4_tile_enabled() {
     return on;
 }
 
+// ---- I-020: W2 in column layout + relu^2 zero skip (decode / verify / small groups) ----
+bool nc_w2t_enabled() {
+    static const bool on = [] {
+        const char* e = std::getenv("STRATA_NC_W2T");
+        return !(e != nullptr && e[0] == '0');
+    }();
+    return on;
+}
+
+bool nc_verify_batched() {
+    static const bool on = [] {
+        const char* e = std::getenv("STRATA_NC_VERIFY_BATCHED");
+        return !(e != nullptr && e[0] == '0');
+    }();
+    return on;
+}
+
+void nc_mxfp4_w2_to_colmajor(uint8_t* q, uint8_t* s, int L, int I) {
+    const int qb = I / 2, nb = I / 32, hl = L / 2;
+    std::vector<uint8_t> tq((size_t)I * (size_t)hl), ts((size_t)nb * (size_t)L);
+    for (int r2 = 0; r2 < hl; ++r2) {                       // rows 2*r2 and 2*r2+1 -> byte r2 of every column
+        const uint8_t* a = q + (size_t)(2 * r2) * (size_t)qb;
+        const uint8_t* b = a + qb;
+        for (int c2 = 0; c2 < qb; ++c2) {                   // columns 2*c2 (low nibbles) and 2*c2+1 (high nibbles)
+            const uint8_t x = a[c2], y = b[c2];
+            tq[(size_t)(2 * c2) * (size_t)hl + (size_t)r2]     = (uint8_t)((x & 0x0Fu) | (uint8_t)(y << 4));
+            tq[(size_t)(2 * c2 + 1) * (size_t)hl + (size_t)r2] = (uint8_t)((x >> 4) | (y & 0xF0u));
+        }
+    }
+    for (int r = 0; r < L; ++r)
+        for (int jb = 0; jb < nb; ++jb) ts[(size_t)jb * (size_t)L + (size_t)r] = s[(size_t)r * (size_t)nb + (size_t)jb];
+    std::memcpy(q, tq.data(), tq.size());
+    std::memcpy(s, ts.data(), ts.size());
+}
+
+// One block of 4 warps = one task (MODE 0, batched: task blockIdx.y, slot = task) or one group (MODE 1: its tokens, slots
+// tok_offset + m) x 128 inter columns (split blockIdx.x); warp w owns the 32-column block 4 * split + w. The lanes test their
+// column's activation for the MT tokens of the pass; a block with no non-zero column reads nothing more; else the lanes
+// fetch their NWL x 8 row scales and, four non-zero columns at a time (4 x NWL loads in flight), the columns' words
+// (coalesced: lane l takes words l, l + 32, ...), decode them like the row kernels and add w * x per token. The 4 warps'
+// row sums meet in smem; one partial per (split, slot) goes to part; k_mxfp4_w2t_reduce adds the splits in a fixed order.
+// Needs L == 256 * NWL and inter_dim % 128 == 0.
+template <int MODE, int MT, int NWL>
+__global__ void __launch_bounds__(128) k_mxfp4_w2t_skip(
+    const __nv_bfloat16* __restrict__ inter_in,
+    const uint8_t* const* __restrict__ w2_ptrs, const uint8_t* const* __restrict__ s2_ptrs,
+    const GpuExpertGroup* __restrict__ groups,
+    float* __restrict__ part, int n_slots, int latent_dim, int inter_dim) {
+    __shared__ __align__(16) float red[4][NWL * 256];
+    const int wid = threadIdx.x >> 5, lane = threadIdx.x & 31;
+    const int split = blockIdx.x;
+    const uint8_t* q;
+    const uint8_t* sc_base;
+    int slot0, cnt;
+    if (MODE == 0) {
+        q = w2_ptrs[blockIdx.y]; sc_base = s2_ptrs[blockIdx.y]; slot0 = blockIdx.y; cnt = 1;
+    } else {
+        const GpuExpertGroup grp = groups[blockIdx.y];
+        q = grp.w2_packed; sc_base = grp.w2_scale; slot0 = grp.tok_offset; cnt = grp.count;
+    }
+    if (cnt <= 0) return;   // empty group slot (uniform across the block): its tasks do not exist
+    const size_t col_words = (size_t)(latent_dim >> 3);   // uint32 words per column
+    const int jb = split * 4 + wid;
+    const int j = (jb << 5) + lane;
+    for (int m0 = 0; m0 < cnt; m0 += MT) {
+        const int mc = min(MT, cnt - m0);
+        float acc[MT][NWL * 8];
+        #pragma unroll
+        for (int m = 0; m < MT; ++m)
+            #pragma unroll
+            for (int i = 0; i < NWL * 8; ++i) acc[m][i] = 0.0f;
+        float xv[MT];
+        bool nz = false;
+        #pragma unroll
+        for (int m = 0; m < MT; ++m) {
+            xv[m] = 0.0f;
+            if (m < mc) {
+                const uint16_t raw = __ldg(reinterpret_cast<const uint16_t*>(inter_in) +
+                                           (size_t)(slot0 + m0 + m) * (size_t)inter_dim + (size_t)j);
+                xv[m] = __uint_as_float((uint32_t)raw << 16);
+                nz |= (raw & 0x7FFFu) != 0;
+            }
+        }
+        unsigned mask = __ballot_sync(0xFFFFFFFFu, nz);
+        if (mask != 0u) {   // warp-uniform
+            uint2 sv[NWL];
+            #pragma unroll
+            for (int w = 0; w < NWL; ++w)
+                sv[w] = __ldg(reinterpret_cast<const uint2*>(sc_base + (size_t)jb * (size_t)latent_dim) + lane + 32 * w);
+            bool sc_ready = false;
+            float sc[NWL][8];
+            while (mask != 0u) {
+                int k[4];
+                bool v[4];
+                #pragma unroll
+                for (int u = 0; u < 4; ++u) {
+                    v[u] = mask != 0u;
+                    k[u] = v[u] ? (__ffs(mask) - 1) : k[0];
+                    if (v[u]) mask &= mask - 1u;
+                }
+                uint32_t wv[4][NWL];
+                #pragma unroll
+                for (int u = 0; u < 4; ++u)
+                    #pragma unroll
+                    for (int w = 0; w < NWL; ++w)
+                        wv[u][w] = nc_ld_cs_u32(reinterpret_cast<const uint32_t*>(q) + (size_t)((jb << 5) + k[u]) * col_words +
+                                                lane + 32 * w);
+                if (!sc_ready) {   // after the first column loads are issued
+                    #pragma unroll
+                    for (int w = 0; w < NWL; ++w) {
+                        const uint32_t sb[2] = {sv[w].x, sv[w].y};
+                        #pragma unroll
+                        for (int i = 0; i < 8; ++i) sc[w][i] = 0.5f * d_e8m0_to_f32((uint8_t)(sb[i >> 2] >> (8 * (i & 3))));
+                    }
+                    sc_ready = true;
+                }
+                float xs[4][MT];
+                #pragma unroll
+                for (int u = 0; u < 4; ++u)
+                    #pragma unroll
+                    for (int m = 0; m < MT; ++m) {
+                        const float t = __shfl_sync(0xFFFFFFFFu, xv[m], k[u]);
+                        xs[u][m] = v[u] ? t : 0.0f;   // a repeated column adds w * 0 = 0: no change
+                    }
+                #pragma unroll
+                for (int w = 0; w < NWL; ++w)
+                    #pragma unroll
+                    for (int u = 0; u < 4; ++u) {
+                        float f[8];
+                        nc_mxfp4_word8_f32(wv[u][w], 1.0f, f);
+                        #pragma unroll
+                        for (int i = 0; i < 8; ++i) {
+                            const float a = f[i] * sc[w][i];
+                            #pragma unroll
+                            for (int m = 0; m < MT; ++m) acc[m][w * 8 + i] = fmaf(a, xs[u][m], acc[m][w * 8 + i]);
+                        }
+                    }
+            }
+        }
+        #pragma unroll
+        for (int m = 0; m < MT; ++m) {
+            if (m >= mc) break;   // uniform across the block
+            #pragma unroll
+            for (int w = 0; w < NWL; ++w) {
+                float4* d4 = reinterpret_cast<float4*>(&red[wid][8 * (lane + 32 * w)]);
+                d4[0] = make_float4(acc[m][w * 8 + 0], acc[m][w * 8 + 1], acc[m][w * 8 + 2], acc[m][w * 8 + 3]);
+                d4[1] = make_float4(acc[m][w * 8 + 4], acc[m][w * 8 + 5], acc[m][w * 8 + 6], acc[m][w * 8 + 7]);
+            }
+            __syncthreads();
+            float* dst = part + ((size_t)split * (size_t)n_slots + (size_t)(slot0 + m0 + m)) * (size_t)latent_dim;
+            for (int r = threadIdx.x; r < latent_dim; r += 128) dst[r] = (red[0][r] + red[1][r]) + (red[2][r] + red[3][r]);
+            __syncthreads();
+        }
+    }
+}
+
+// Adds the nsplit partial sums of each (slot, row) in split order and accumulates them into latent_accum[token] x weight.
+// Grid (units, ceil(L / 128)), 128 threads: one row per thread, the units' tokens in turn.
+template <int MODE>
+__global__ void __launch_bounds__(128) k_mxfp4_w2t_reduce(
+    const float* __restrict__ part, int nsplit, int n_slots,
+    const int32_t* __restrict__ tok_idx, const float* __restrict__ weights, const GpuExpertGroup* __restrict__ groups,
+    float* __restrict__ latent_accum, int latent_dim) {
+    int slot0, cnt;
+    if (MODE == 0) { slot0 = blockIdx.x; cnt = 1; }
+    else { const GpuExpertGroup grp = groups[blockIdx.x]; slot0 = grp.tok_offset; cnt = grp.count; }
+    const int r = blockIdx.y * 128 + threadIdx.x;
+    if (cnt <= 0 || r >= latent_dim) return;
+    const size_t stride = (size_t)n_slots * (size_t)latent_dim;
+    for (int m = 0; m < cnt; ++m) {
+        const int slot = slot0 + m;
+        const float* src = part + (size_t)slot * (size_t)latent_dim + r;
+        float acc = 0.0f;
+        #pragma unroll 8
+        for (int sp = 0; sp < nsplit; ++sp) acc += __ldg(src + (size_t)sp * stride);
+        atomicAdd(&latent_accum[(size_t)tok_idx[slot] * (size_t)latent_dim + r], acc * weights[slot]);
+    }
+}
+
+static int nc_w2t_nsplit(int n_slots, int inter_dim, int cap) {   // 128 columns a split; 0 = the scratch is too small
+    if (inter_dim % 128 != 0) return 0;
+    const int ns = inter_dim / 128;
+    return ((long long)ns * n_slots <= cap) ? ns : 0;
+}
+
+static void nc_w2t_down_batched(const __nv_bfloat16* inter, const uint8_t* const* w2, const uint8_t* const* s2,
+                                const int32_t* tok, const float* wts, float* accum, int n_tasks, int L, int I,
+                                float* part, int cap, cudaStream_t st) {
+    // chunks of tasks so nsplit x chunk fits the scratch (decode: one chunk, 32 splits x 10 or 30 tasks)
+    const int ns = I / 128;
+    const int chunk_max = std::max(1, cap / ns);
+    for (int t0 = 0; t0 < n_tasks; t0 += chunk_max) {
+        const int n = std::min(chunk_max, n_tasks - t0);
+        k_mxfp4_w2t_skip<0, 1, 3><<<dim3(ns, n), 128, 0, st>>>(inter + (size_t)t0 * (size_t)I, w2 + t0, s2 + t0, nullptr,
+                                                               part, n, L, I);
+        k_mxfp4_w2t_reduce<0><<<dim3(n, (L + 127) / 128), 128, 0, st>>>(part, ns, n, tok + t0, wts + t0, nullptr, accum, L);
+    }
+}
+
 void nc_mxfp4_experts_gpu_grouped(
     const __nv_bfloat16* latent_in,
     const GpuExpertGroup* d_groups, int n_groups,
     const int32_t* d_group_tok_ids, const float* d_group_weights,
     __nv_bfloat16* inter_scratch, float* latent_accum,
     int latent_dim, int inter_dim, float clamp_scale, cudaStream_t stream,
-    bool use_tc, bool use_tile) {
+    bool use_tc, bool use_tile, bool w2t, float* w2t_part, int w2t_cap, int n_slots) {
     if (n_groups <= 0) return;
 #if defined(STRATA_USE_HIP)
     use_tc = false;  // the WMMA grouped kernels are compiled out (empty) on HIP
 #endif
+    if (w2t) {
+        // I-020: W2 in column layout (never on tensor-core cards). W1 as usual; W2 = the zero-skip column kernel for small
+        // groups (decode verify, short prefill chunks), else (tiled prefill, or the scratch is too small) the MODE 2 tiles.
+        if (use_tile) {
+            k_mxfp4_tile_grouped<0><<<dim3((inter_dim + 63) / 64, n_groups), 256, 0, stream>>>(
+                latent_in, d_groups, d_group_tok_ids, nullptr, inter_scratch, nullptr,
+                inter_dim, latent_dim, clamp_scale, 1.0f / clamp_scale);
+        } else {
+            k_mxfp4_w1_act_grouped<<<dim3((inter_dim + 15) / 16, n_groups), 128, 0, stream>>>(
+                latent_in, d_groups, d_group_tok_ids, inter_scratch,
+                inter_dim, latent_dim, clamp_scale, 1.0f / clamp_scale);
+        }
+        const int ns = (use_tile || n_slots <= 0) ? 0 : nc_w2t_nsplit(n_slots, inter_dim, w2t_cap);
+        if (ns > 0) {
+            k_mxfp4_w2t_skip<1, 2, 3><<<dim3(ns, n_groups), 128, 0, stream>>>(
+                inter_scratch, nullptr, nullptr, d_groups, w2t_part, n_slots, latent_dim, inter_dim);
+            k_mxfp4_w2t_reduce<1><<<dim3(n_groups, (latent_dim + 127) / 128), 128, 0, stream>>>(
+                w2t_part, ns, n_slots, d_group_tok_ids, d_group_weights, d_groups, latent_accum, latent_dim);
+        } else {
+            k_mxfp4_tile_grouped<2><<<dim3((latent_dim + 63) / 64, n_groups), 256, 0, stream>>>(
+                inter_scratch, d_groups, d_group_tok_ids, d_group_weights, nullptr, latent_accum,
+                latent_dim, inter_dim, clamp_scale, 1.0f / clamp_scale);
+        }
+        return;
+    }
     if (!use_tc && use_tile && (latent_dim & 31) == 0 && (inter_dim & 31) == 0) {
         k_mxfp4_tile_grouped<0><<<dim3((inter_dim + 63) / 64, n_groups), 256, 0, stream>>>(
             latent_in, d_groups, d_group_tok_ids, nullptr, inter_scratch, nullptr,
