@@ -11,9 +11,9 @@ format. The upstream base is recorded in every row.
 
 | Version | Date | Upstream base | Model(s) | Headline | Enhancements | Rig build / profile | Status |
 |---|---|---|---|---|---|---|---|
-| [v0.2.0](#v020) | 2026-12-25 | Strata v0.2.41 (`b931c306`) | NemoChonk-Nano-95B-A7B (Mistral 5 Nano) | Faster decode (W2 column layout, Q8_0 down projections) and long prompts (sampled top-k, sparse MQA, re-fitted pipe) | E-016 … E-020 | build-018 / profile-020 | candidate |
+| [v0.2.0](#v020) | 2026-12-25 | Strata v0.2.41 (`b931c306`) | NemoChonk-Nano-95B-A7B (Mistral 5 Nano) | Faster decode (W2 column layout, Q8_0 down projections) and long prompts (sampled top-k, sparse MQA, re-fitted pipe) | E-016 … E-020 | build-018 / profile-020 | **live** (since 2026-12-25 12:26 JST) |
 | [v0.1.0](#v010) | 2026-12-25 | Strata v0.2.41 (`b931c306`) | NemoChonk-Nano-95B-A7B (Mistral 5 Nano) | Faster prompts (tiled expert + indexer kernels) and decode (draft-word list) | E-013 … E-015 | build-017 (built, not run live) | released |
-| [v0.0.1](#v001) | 2026-12-24 | Strata v0.2.41 (`b931c306`) | NemoChonk-Nano-95B-A7B (Mistral 5 Nano) | First release: 6-card P100 + V100 support for the nc engine | E-001 … E-012 | build-016 / profile-019 | **live** |
+| [v0.0.1](#v001) | 2026-12-24 | Strata v0.2.41 (`b931c306`) | NemoChonk-Nano-95B-A7B (Mistral 5 Nano) | First release: 6-card P100 + V100 support for the nc engine | E-001 … E-012 | build-016 / profile-019 | rollback |
 
 ---
 
@@ -26,7 +26,7 @@ format. The upstream base is recorded in every row.
 (the `nc` engine in `engine/src/nemochonk/`). Upstream base unchanged: Strata v0.2.41.
 
 **Rig:** 4 × Tesla P100 (one 12 GB, three 16 GB) + 2 × Tesla V100-PCIE-16GB, CUDA 12.9, split `5,11,17,23,32`,
-all 14,848 experts in VRAM. Baseline: v0.1.0 (build-017). Candidate: build-018 / profile-020.
+all 14,848 experts in VRAM. Baseline: v0.1.0 (build-017). Live: build-018 / profile-020 since 2026-12-25 12:26 JST (rollback: profile-019 / build-016).
 
 ### Enhancements
 
