@@ -586,6 +586,11 @@ int run_serve(NcEngine& eng, const NcEngineOpts& opts) {
 
                 eng.reset_stats();
                 int forwarded = 0;
+                // FIX-02 (lead patch 2026-12-25): with --prefill-pipe hand each text / image segment to the engine whole,
+                // as the text-only path does, so its planned chunks overlap across the GPU stages. Before, every segment
+                // was cut into max_chunk (4,096) pieces, each a separate short pipeline fill + drain: ~700 tok/s on long
+                // image chats instead of ~2,000+.
+                const bool img_pipe = eng.prefill_pipe_enabled();
                 for (size_t oi = 0; oi < ops.size(); ++oi) {
                     const auto& op = ops[oi];
                     int op_off = 0;
@@ -594,7 +599,19 @@ int run_serve(NcEngine& eng, const NcEngineOpts& opts) {
                             stopped_prefill = true;
                             break;
                         }
-                        const int chunk = std::min(op.len - op_off, step_chunk);
+                        const int chunk = img_pipe ? (op.len - op_off) : std::min(op.len - op_off, step_chunk);
+                        if (img_pipe) {
+                            const int fwd0 = forwarded;
+                            eng.prefill_chunk_cb = [&, fwd0](int done, int total) -> bool {
+                                (void)total;
+                                const double cur_pp_ms = std::chrono::duration<double, std::milli>(
+                                    std::chrono::steady_clock::now() - t0).count();
+                                const double pp_tps = (cur_pp_ms > 1e-6) ? ((double)(fwd0 + done) * 1000.0 / cur_pp_ms) : 0.0;
+                                std::printf("PP %d %zu %.2f %.2f\n", reused + fwd0 + done, effective_prompt_tokens, cur_pp_ms, pp_tps);
+                                std::fflush(stdout);
+                                return !is_stopped();
+                            };
+                        }
                         const bool is_last = (oi + 1 == ops.size()) && (op_off + chunk == op.len);
                         const bool want_logits = is_last && (max_new > 0) && (temp > 0.0f);
                         int* greedy_ptr = (is_last && max_new > 0) ? &next_id : nullptr;
@@ -604,6 +621,7 @@ int run_serve(NcEngine& eng, const NcEngineOpts& opts) {
                                                           want_logits ? &logits : nullptr, greedy_ptr, err)
                             : eng.forward_tokens(op.ids_ptr + op_off, chunk, want_logits,
                                                  want_logits ? &logits : nullptr, greedy_ptr, err);
+                        if (img_pipe) eng.prefill_chunk_cb = nullptr;
                         if (!fwd_ok) {
                             std::printf("ERR %s\n", err.c_str());
                             std::fflush(stdout);
