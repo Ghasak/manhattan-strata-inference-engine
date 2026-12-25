@@ -11,13 +11,46 @@ format. The upstream base is recorded in every row.
 
 | Version | Date | Upstream base | Model(s) | Headline | Enhancements | Rig build / profile | Status |
 |---|---|---|---|---|---|---|---|
-| [v0.2.3](#v023) | 2026-12-25 | Strata v0.2.41 (`b931c306`) | NemoChonk-Nano-95B-A7B (Mistral 5 Nano) | Hotfix: image chats use the whole-segment pipelined prefill; context 1M | E-022 | build-021 / profile-022 | candidate |
-| [v0.2.1](#v021) | 2026-12-25 | Strata v0.2.41 (`b931c306`) | NemoChonk-Nano-95B-A7B (Mistral 5 Nano) | Hotfix: fast image encoding (GPU patch embed / merger / encoder blocks, parallel per-card encode, image cache) | E-021 | build-019 / profile-021 | candidate |
-| [v0.2.0](#v020) | 2026-12-25 | Strata v0.2.41 (`b931c306`) | NemoChonk-Nano-95B-A7B (Mistral 5 Nano) | Faster decode (W2 column layout, Q8_0 down projections) and long prompts (sampled top-k, sparse MQA, re-fitted pipe) | E-016 … E-020 | build-018 / profile-020 | candidate |
+| [v0.2.4](#v024) | 2026-12-25 | Strata v0.2.41 (`b931c306`) | NemoChonk-Nano-95B-A7B (Mistral 5 Nano) | Copy (lookup) drafts behind a measured cost gate, on by default with MTP | E-023 | build-022 / profile-024 | released (ship pending) |
+| [v0.2.3](#v023) | 2026-12-25 | Strata v0.2.41 (`b931c306`) | NemoChonk-Nano-95B-A7B (Mistral 5 Nano) | Hotfix: image chats use whole-segment pipelined prefill; 1M context | E-022 | build-021 / profile-023 | **live** (since 2026-12-25 18:18 JST) |
+| [v0.2.1](#v021) | 2026-12-25 | Strata v0.2.41 (`b931c306`) | NemoChonk-Nano-95B-A7B (Mistral 5 Nano) | Hotfix: fast image encoding (GPU patch embed / merger / encoder blocks, parallel per-card encode, image cache) | E-021 | build-019 / profile-021 | superseded by v0.2.3 (rollback) |
+| [v0.2.0](#v020) | 2026-12-25 | Strata v0.2.41 (`b931c306`) | NemoChonk-Nano-95B-A7B (Mistral 5 Nano) | Faster decode (W2 column layout, Q8_0 down projections) and long prompts (sampled top-k, sparse MQA, re-fitted pipe) | E-016 … E-020 | build-018 / profile-020 | superseded (second rollback) |
 | [v0.1.0](#v010) | 2026-12-25 | Strata v0.2.41 (`b931c306`) | NemoChonk-Nano-95B-A7B (Mistral 5 Nano) | Faster prompts (tiled expert + indexer kernels) and decode (draft-word list) | E-013 … E-015 | build-017 (built, not run live) | released |
-| [v0.0.1](#v001) | 2026-12-24 | Strata v0.2.41 (`b931c306`) | NemoChonk-Nano-95B-A7B (Mistral 5 Nano) | First release: 6-card P100 + V100 support for the nc engine | E-001 … E-012 | build-016 / profile-019 | **live** |
+| [v0.0.1](#v001) | 2026-12-24 | Strata v0.2.41 (`b931c306`) | NemoChonk-Nano-95B-A7B (Mistral 5 Nano) | First release: 6-card P100 + V100 support for the nc engine | E-001 … E-012 | build-016 / profile-019 | rollback |
 
 ---
+
+## v0.2.4
+
+*2026-12-25 · tag `manhattan-v0.2.4` · release from `develop` (`release/v0.2.4`) · upstream base Strata v0.2.41 (`b931c306`).*
+
+**Why:** at the live 1M settings decode is ~92 tok/s on fresh text but the model often repeats text that is already
+in the chat (code rewrites, edits, quoted files). MTP depth 2 guesses at most 2 tokens a step; a copy of the chat can
+propose up to 5 and is usually right.
+
+### Enhancements
+
+| ID | Change | Area | Files | Measured effect | Switch |
+|---|---|---|---|---|---|
+| E-023 | I-021: copy (suffix lookup) drafts offered next to MTP drafts on every decode step; a host-side gate measures each step kind's wall time per verify-row count and a decayed per-token acceptance (MTP, lookup by match length) and verifies the copy only when it gives more expected tokens per ms; re-probes a turned-down bucket every 16th offer. Output exact (greedy) / exactly distributed (speculative sampling) | decode | `nc_lookup_gate.hpp` (new), `nc_engine.cu`, `nc_engine.hpp`, `nc_main.cpp`, `nc_unit_test.cpp`, `tools/manhattan/rig/gate_ab.sh` | see A/B below | `STRATA_NC_LOOKUP_GATE=0` |
+
+### A/B (MEASURED, AB-04a, CLI, live 1M flags, MTP depth 2, temp 1.0 / top_p 0.95, 384 tokens, n = 4, vs build-021 / v0.2.3)
+
+| Prompt | v0.2.3 tok/s (median) | v0.2.4 tok/s (median) | Delta | Copy drafts accepted |
+|---|---|---|---|---|
+| essay (fresh text) | 91.8 | 94.7 | +3.2 % (noise) | 14–74 % (gate turns most offers down) |
+| code rewrite (6,000-char file, one rename) | 117.0 | 161.2 | **+37.8 %** | 98.7 %, 5.54 tok/step |
+| edit one function | 77.1 | 100.7 | **+30.6 %** | 79–92 % |
+
+Unit tests PASS on P100-16 and V100 (`test_lookup_gate`); `STRATA_NC_LOOKUP_GATE=0` = v0.2.3 speed (117.1 / 116.2 tok/s on
+the code prompt). Greedy chat check (AB-05): v0.2.3 run 1 vs run 2 already differ at a near-tie (byte 141, the known
+atomicAdd behaviour); v0.2.4 run 1 is byte-identical to v0.2.3 run 2.
+
+### Not in this release
+
+DSA-01 (`feature/nc-dsa-dec-multi`, MTP-verify indexer scorer reading each key once + multi-CTA top-k): kernel 1.11–1.26×
+faster at T = 3 and decode +7.6 % at 400k tokens (AB-05), but its own unit test FAILS (top-k set differs from the one-CTA
+kernel: 260–269 indices on bit-identical scores) — held back until that is understood.
 
 ## v0.2.3
 
@@ -37,8 +70,31 @@ text-only path does.
 |---|---|---|---|---|---|
 | E-022 | Image requests hand each text / image segment to the engine whole under `--prefill-pipe` (PP progress kept through the chunk callback) | images / PP | `nc_main.cpp` | see the gate below | — |
 
-Profile-022 = profile-021 with `--ctx 1048576` (1M context; the model's `max_position_embeddings`), parking unchanged
-(102,400 MiB / 20 slots / from 1,024 tokens).
+### Ship (2026-12-25)
+
+- **profile-022** = profile-021 + `--ctx 1048576` with the old split `5,11,17,23,32`: only 93.8 % of the experts fit in VRAM
+  at 1M, so `switch.sh` rolled back to profile-021 by itself. Never live.
+- **profile-023 (live since 18:18:00 JST)** = profile-021 with only `exe` (build-021), `--ctx 262144 -> 1048576`,
+  `--split-blocks 5,11,17,23,32 -> 6,12,18,25,33` (14,848 / 14,848 experts in VRAM at 1M), `log`, `_ticket`, `_note`.
+  Parking unchanged: `--conversation-cache-mib 102400`, `--conversation-cache-slots 20`, `--conversation-cache-min-tokens 1024`.
+
+### Gate (MEASURED, bench.py, temp 1.0 / top_p 0.95, 256 out; TGS / PP / TTFT)
+
+| Prompt | v0.2.0 / profile-020 | v0.2.3 test c1m_a (:18091) | v0.2.3 / profile-023 live (:8091) |
+|---|---|---|---|
+| 703 | 107.3 / 473.9 / 1.48 s | 114.3 / 456.2 / 1.55 s | 110.3 / 469.1 / 1.50 s |
+| 28,302 | 83.2 / 2,114.0 / 13.39 s | 81.1 / 2,062.4 / 13.72 s | 76.9 / 2,065.4 / 13.70 s |
+| 113,112 | 83.5 / 2,315.4 / 48.85 s | 69.9 / 2,502.7 / 45.20 s | 87.3 / 2,397.6 / 47.18 s |
+
+TGS at temp 1.0 moves with MTP acceptance (113k: 45 % on c1m_a, 65 % live).
+Long image chat (98,659 tokens, 4 new screenshots): text part read at ~2,770 tok/s (was 680–820 before E-022).
+
+### Known limit
+
+At 1M context each card has less free VRAM; `image_encode_devices()` then finds room for the picture encoder on one card
+only, so 4 new pictures in one request encode one by one (~40 s; ~14 s in parallel at 262k). One new picture costs
+~10–13 s either way; repeated pictures come from the image cache. The encoder log phase `h2d` includes GPU compute
+(the synchronous weight copy waits for the previous GEMMs). Next idea: I-044 (smaller encoder working memory). E-022 = idea I-043.
 
 ---
 
@@ -79,7 +135,7 @@ Next ideas: reuse across identical images (content hash), opt-in lower image siz
 (the `nc` engine in `engine/src/nemochonk/`). Upstream base unchanged: Strata v0.2.41.
 
 **Rig:** 4 × Tesla P100 (one 12 GB, three 16 GB) + 2 × Tesla V100-PCIE-16GB, CUDA 12.9, split `5,11,17,23,32`,
-all 14,848 experts in VRAM. Baseline: v0.1.0 (build-017). Candidate: build-018 / profile-020.
+all 14,848 experts in VRAM. Baseline: v0.1.0 (build-017). Live: build-018 / profile-020 since 2026-12-25 12:26 JST (rollback: profile-019 / build-016).
 
 ### Enhancements
 

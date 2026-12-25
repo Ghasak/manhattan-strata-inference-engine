@@ -1136,10 +1136,11 @@ int main(int argc, char** argv) {
                      (double)(st.mtp_accepted + st.mtp_steps) / (double)st.mtp_steps);
     }
     if (st.lookup_steps > 0) {
-        std::fprintf(stderr, "[nc] Lookup: accepted=%llu/%llu (%.1f%%, %.2f tok/step)\n",
+        std::fprintf(stderr, "[nc] Lookup: accepted=%llu/%llu (%.1f%%, %.2f tok/step), gate turned down %llu\n",
                      (unsigned long long)st.lookup_accepted, (unsigned long long)st.lookup_drafted,
                      100.0 * (double)st.lookup_accepted / std::max<double>(1.0, (double)st.lookup_drafted),
-                     (double)(st.lookup_accepted + st.lookup_steps) / (double)st.lookup_steps);
+                     (double)(st.lookup_accepted + st.lookup_steps) / (double)st.lookup_steps,
+                     (unsigned long long)st.lookup_gated);
     }
     if (st.elastic_borrows > 0 || st.elastic_returns > 0) {
         std::fprintf(stderr, "[nc] Elastic VMM: borrowed=%llu chunks, returned=%llu chunks\n",
@@ -1297,10 +1298,11 @@ int main(int argc, char** argv) {
                      (double)(st.mtp_accepted + st.mtp_steps) / (double)st.mtp_steps);
     }
     if (st.lookup_steps > 0) {
-        std::fprintf(stderr, "[nc] Lookup: accepted=%llu/%llu (%.1f%%, %.2f tok/step)\n",
+        std::fprintf(stderr, "[nc] Lookup: accepted=%llu/%llu (%.1f%%, %.2f tok/step), gate turned down %llu\n",
                      (unsigned long long)st.lookup_accepted, (unsigned long long)st.lookup_drafted,
                      100.0 * (double)st.lookup_accepted / std::max<double>(1.0, (double)st.lookup_drafted),
-                     (double)(st.lookup_accepted + st.lookup_steps) / (double)st.lookup_steps);
+                     (double)(st.lookup_accepted + st.lookup_steps) / (double)st.lookup_steps,
+                     (unsigned long long)st.lookup_gated);
     }
     if (st.elastic_borrows > 0 || st.elastic_returns > 0) {
         std::fprintf(stderr, "[nc] Elastic VMM: borrowed=%llu chunks, returned=%llu chunks\n",

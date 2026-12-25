@@ -14,13 +14,45 @@ Status: **open** (not started) · **active** (a feature branch exists) · **done
 | I-007 | Take in upstream Strata releases after v0.2.41 | maintenance | upstream moves fast; fixes and new models | — | merge of an upstream tag (MAINTAINING.md §3) | open |
 | I-018 | Deterministic pick sum + verify-window tiles + graph-internal hits | decode speed | Removes the atomicAdd nondeterminism (known limit); verify T=3 costs ~1.7–2× a T=1 step (MEASURED) vs their 1.3–1.95× (CLAIMED) | +4–8 % TGS with MTP on, +0 without (INFERRED; effort M) | `nc_kernels.cu`, `nc_engine.cu` (decode-fast groups) | open |
 | I-019 | LUT-free MXFP4 decode (nib8_f32) + x-in-register expert kernels | decode speed | MEASURED (micro-bench, P100, 10 picks): Scream-P100's x-in-register shape was 0.53–0.66× (slower) than our v2 kernels; our same-bits variants were ×1.03–1.11 (W1 more rows per CTA, W2 x in registers 4 rows a warp); LUT-free decode not tested | ≈ +1–2 % TGS (INFERRED) | `nc_kernels.cu` | open |
-| I-021 | Conversation-lookup drafts with a measured cost gate; MTP-head trade study | decode speed | Their MTP head lost to prompt lookup (86 → 107 tok/s, CLAIMED); our MTP depth 2 ≈ depth 1 (MEASURED) | +2–10 % on edits, 0–2 % fresh (INFERRED; effort M) | `nc_engine.cu`, `spec/` drafter wiring | open |
 | I-022 | Launch-count reduction / fusion in the decode chain | decode speed | Fork per-launch cost model t = 4.1 µs + bytes/560 GB/s; ~20 small kernels per block (MEASURED); measure with nsys first | +1–3 % TGS (INFERRED; effort M) | `nc_kernels.cu`, `nc_engine.cu` | open |
 | I-023 | Register prefetch / chunk lookahead for MQA decode attention on Volta | decode speed | Fork PA_V70_PREFETCH: attention kernel 8–10 % faster at 2K–32K, whole model ~0 (CLAIMED) | +0–1 % TGS (INFERRED; effort S) | `nc_kernels.cu` (k_mqa_attn_mqa16) | open |
 | I-024 | Verify-window expert cap (ECAP) for nc MTP verify + cap/depth/min-p sweep (changes output; opt-in) | decode speed | Verify step ~1.7–2× a T=1 step (MEASURED); T=3 gives 30 picks → cap 16 = 47 % fewer expert rows; fork +16.2/+17.7 % at cap 16/20 on a 4-token window (CLAIMED) | +5–12 % TGS with MTP (INFERRED; effort S) | `nc_kernels.cu`, `nc_engine.cu` (group builders, after router top-k) | open |
 | I-025 | FP16 HFMA2 dense Q8_0 prefill GEMM (k_hgc/k_hg3) + sassfix.py register-bank pass (changes output; opt-in) | prompt speed | P100 dense prefill is cuBLAS SGEMM f32: 35.4 ms vs 20.0 Hgemm vs 22.0 k_hgc (CLAIMED bench); k_hg3 12.0 TFLOPS at 125 W vs 9.3 f32 peak; sassfix +3–4 % (CLAIMED) | +10–25 % PP / TTFT (INFERRED; effort M) | `nc_kquant_kernels.cu`, build post-ptxas step (`sassfix.py`) | open |
 | I-026 | Q8_0 decode GEMV: split q/s layout (one 16-B load per lane), folded-scale fmaf, per-shape layout table, x in smem for verify windows (changes output; opt-in) | decode speed | MEASURED (micro-bench, P100, all dense shapes): M=1 ×1.00–1.12 with the same bits, M=3 (MTP verify) slower ×0.70–0.98; needs a load-time repack (same VRAM) | ≈ +2–3 % TGS if used for M=1 only (INFERRED) | `nc_kquant_kernels.cu`, `nc_engine.cu` (Q8_0 loader) | open |
 | I-027 | sm_70 tensor-core path for the DSA indexer scorer + MQA attention on V100 (FP16 hi/lo split) (changes output; opt-in) | decode speed | V100 stages only; decode verify of the 8 DSA layers could drop 10–30 % of attention time; P100 is the wall | +1–3 % TGS (INFERRED; effort L) | `nc_kernels.cu` (k_mqa_attn_tiled_tc, k_dsa_indexer_scores_tc) | open |
+| I-044 | Smaller picture-encoder working memory (attention scores in row chunks; batched head GEMMs) so several cards can encode at 1M context | images | at 1M only one card has room (`image_encode_devices()`), so 4 new pictures encode in series: ~40 s vs ~14 s at 262k (MEASURED 2026-12-25) | 4 new pictures at 1M ~40 → ~14 s (INFERRED) | `nc_mmproj.hpp`, `nc_engine.cu` | open — waits for the operator |
+
+## Next round plan — Mistral 5 Nano on v0.2.0 (estimates, 2026-12-25)
+
+All gains are INFERRED (not measured), against v0.2.0 as shipped (server gate: 703 tokens 107.3 / 474 / 1.48 s;
+28,302 tokens 83.2 / 2,114 / 13.4 s; 113,112 tokens 83.5 / 2,315 / 48.9 s, TGS / PP / TTFT). Time = the lead writes
+the code, pushes, builds on the rig, unit-tests and runs the engine A/B ([ENGINE_METHOD.md](ENGINE_METHOD.md));
+add ~1 h per release + server gate + switch. Run only on the owner's word.
+
+| # | Experiment | Idea | TGS | PP | TTFT | Changes output? | Lead time | Confidence |
+|---|---|---|---|---|---|---|---|---|
+| 1 | ~~Lookup drafts with a cost gate~~ done in v0.2.4 | I-021 | 0 % fresh text; +10–40 % code edits / rewrites | 0 | 0 | no | 2–3 h | medium |
+| 2 | Merge small decode kernels (~20 launches per block) | I-022 | +3–8 % | 0 | 0 | no | 6–10 h | medium |
+| 3 | CUDA graphs for the 8 DSA blocks | I-004 | +1–3 % | 0 | 0 | no | 3–4 h | high |
+| 4 | Expert cap in the MTP verify window | I-024 / I-035 | +5–10 % | 0 | 0 | yes (opt-in) | 3–4 h | medium |
+| 5 | V100 tensor cores for the verify experts | I-002 | +3–6 % | 0 | 0 | yes (fp16) | 4–6 h | low–medium |
+| 6 | FP16 HFMA2 dense prefill GEMM on P100 (26–43 % of P100 prefill time) | I-025 | 0 | +10–25 % | −10–20 % | yes (opt-in) | 6–8 h | medium |
+| 7 | FP16 expert prefill tiles on P100 | I-032 | 0 | +10–20 % | −10–15 % | yes (opt-in) | 8–12 h | medium |
+| 8 | Faster P100 MODE 2 W2 tile loader (win back the 1.8 % of I-020) | ours | 0 | +1–2 % at 113k | −1–2 % | no | 1–2 h | high |
+| 9 | Split re-check now that the DSA blocks are cheaper | I-005 | 0 | 0–5 % | 0–5 % | no | 1 h | low |
+| 10 | Take in newer upstream Strata releases | I-007 | 0–10 % | ? | ? | maybe | 3–5 h | low |
+| 11 | Several chats writing at once (batching) | ours | −30–50 % per chat, +50–150 % total | 0 | worse under load | no | 4–6 h | medium |
+| 12 | Tensor / expert parallel decode over all 6 cards | ours | +30–100 % | 0 | 0 | no | 3–5 days | low (P2P broken on this host) |
+
+| Round | Experiments | Expected | Time |
+|---|---|---|---|
+| A (same output) | 1 + 3 + 8 | TGS +1–3 % fresh, +10–40 % code work; long PP +1–2 % | ~1 day with release |
+| B (same output) | 2 + 9 | TGS +3–8 %, PP 0–5 % | ~1–1.5 days |
+| C (opt-in, output changes slightly) | 4 + 6 (+ 7) | TGS +5–10 %, PP +15–35 %, TTFT −15–25 % | ~2 days |
+| Big bet | 12 | TGS maybe +30–100 %, may fail | ~1 week |
+
+If A + B + C all work (INFERRED): 703 tokens ~115–125 / ~520–580 / ~1.25–1.35 s; 28k ~90–100 / ~2,500–2,850 /
+~10–11.5 s; 113k ~90–100 / ~2,700–3,100 / ~37–42 s.
 
 ## Open — Flash-Next (main engine)
 
@@ -41,6 +73,8 @@ Status: **open** (not started) · **active** (a feature branch exists) · **done
 
 | ID | Idea | Release | Result |
 |---|---|---|---|
+| I-021 | Copy (lookup) drafts behind a measured cost gate, on by default with MTP | v0.2.4 (E-023), 2026-12-25 | 1M live flags, temp 1.0, n=4: code rewrite 117.0 → **161.2 tok/s (+37.8 %)**, edit 77.1 → **100.7 (+30.6 %)**, essay 91.8 → 94.7 (+3.2 %, noise) |
+| I-043 | Image requests hand each text / image segment to the engine whole under `--prefill-pipe` (ours, hotfix) | v0.2.3 (E-022), 2026-12-25 | long image chats: text read 680–820 → ~2,770 tok/s; live profile-023 113k text 87.3 / 2,397.6 / 47.2 s (TGS / PP / TTFT) |
 | I-042 | Fast image encoding: GPU patch embed / merger / encoder blocks, weights read once, parallel per-card encode, encoded-image cache (ours, hotfix) | v0.2.1 (E-021), 2026-12-25 | operator screenshot: 1 new image TTFT 88 → 15.8 s; 4 new images > 300 → 22.7 s; repeated images 10.0 s; same encoder output |
 | I-020 | Column-major expert DOWN with relu² zero skip in decode / verify; MTP verify through the batched kernels | v0.2.0 (E-016), 2026-12-25 | decode MTP depth 2 temp 1.0 76.00 → **91.78 tok/s (+20.8 %)**, drafter off 70.19 → 73.17 (+4.2 %), n=4; 113k prefill −1.8 % |
 | I-038 | Q8_0 down projections (dense FFN, shared expert) via a column copy with relu² zero skip (new idea, ours) | v0.2.0 (E-017), 2026-12-25 | on/off: drafter off +1.6 %, MTP depth 2 +6.3 % (n=3, acceptance-noisy); P100 K 12,288 M 1 203 → 45 µs |
