@@ -1,5 +1,8 @@
 # Maintaining Manhattan Strata
 
+How engine code is changed, tested, released and shipped (the working method, for every change and every new model):
+**[ENGINE_METHOD.md](ENGINE_METHOD.md)**.
+
 Branches, merges and releases follow git-flow: **[BRANCHING.md](BRANCHING.md)** (enforced on GitHub). Releases are
 recorded in **[RELEASES.md](RELEASES.md)**, ideas in **[IDEAS.md](IDEAS.md)**.
 

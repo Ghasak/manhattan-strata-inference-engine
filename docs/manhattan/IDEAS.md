@@ -22,6 +22,38 @@ Status: **open** (not started) · **active** (a feature branch exists) · **done
 | I-026 | Q8_0 decode GEMV: split q/s layout (one 16-B load per lane), folded-scale fmaf, per-shape layout table, x in smem for verify windows (changes output; opt-in) | decode speed | MEASURED (micro-bench, P100, all dense shapes): M=1 ×1.00–1.12 with the same bits, M=3 (MTP verify) slower ×0.70–0.98; needs a load-time repack (same VRAM) | ≈ +2–3 % TGS if used for M=1 only (INFERRED) | `nc_kquant_kernels.cu`, `nc_engine.cu` (Q8_0 loader) | open |
 | I-027 | sm_70 tensor-core path for the DSA indexer scorer + MQA attention on V100 (FP16 hi/lo split) (changes output; opt-in) | decode speed | V100 stages only; decode verify of the 8 DSA layers could drop 10–30 % of attention time; P100 is the wall | +1–3 % TGS (INFERRED; effort L) | `nc_kernels.cu` (k_mqa_attn_tiled_tc, k_dsa_indexer_scores_tc) | open |
 
+## Next round plan — Mistral 5 Nano on v0.2.0 (estimates, 2026-12-25)
+
+All gains are INFERRED (not measured), against v0.2.0 as shipped (server gate: 703 tokens 107.3 / 474 / 1.48 s;
+28,302 tokens 83.2 / 2,114 / 13.4 s; 113,112 tokens 83.5 / 2,315 / 48.9 s, TGS / PP / TTFT). Time = the lead writes
+the code, pushes, builds on the rig, unit-tests and runs the engine A/B ([ENGINE_METHOD.md](ENGINE_METHOD.md));
+add ~1 h per release + server gate + switch. Run only on the owner's word.
+
+| # | Experiment | Idea | TGS | PP | TTFT | Changes output? | Lead time | Confidence |
+|---|---|---|---|---|---|---|---|---|
+| 1 | Lookup drafts with a cost gate (lookup only while it wins, else MTP) | I-021 | 0 % fresh text; +10–40 % code edits / rewrites | 0 | 0 | no | 2–3 h | medium |
+| 2 | Merge small decode kernels (~20 launches per block) | I-022 | +3–8 % | 0 | 0 | no | 6–10 h | medium |
+| 3 | CUDA graphs for the 8 DSA blocks | I-004 | +1–3 % | 0 | 0 | no | 3–4 h | high |
+| 4 | Expert cap in the MTP verify window | I-024 / I-035 | +5–10 % | 0 | 0 | yes (opt-in) | 3–4 h | medium |
+| 5 | V100 tensor cores for the verify experts | I-002 | +3–6 % | 0 | 0 | yes (fp16) | 4–6 h | low–medium |
+| 6 | FP16 HFMA2 dense prefill GEMM on P100 (26–43 % of P100 prefill time) | I-025 | 0 | +10–25 % | −10–20 % | yes (opt-in) | 6–8 h | medium |
+| 7 | FP16 expert prefill tiles on P100 | I-032 | 0 | +10–20 % | −10–15 % | yes (opt-in) | 8–12 h | medium |
+| 8 | Faster P100 MODE 2 W2 tile loader (win back the 1.8 % of I-020) | ours | 0 | +1–2 % at 113k | −1–2 % | no | 1–2 h | high |
+| 9 | Split re-check now that the DSA blocks are cheaper | I-005 | 0 | 0–5 % | 0–5 % | no | 1 h | low |
+| 10 | Take in newer upstream Strata releases | I-007 | 0–10 % | ? | ? | maybe | 3–5 h | low |
+| 11 | Several chats writing at once (batching) | ours | −30–50 % per chat, +50–150 % total | 0 | worse under load | no | 4–6 h | medium |
+| 12 | Tensor / expert parallel decode over all 6 cards | ours | +30–100 % | 0 | 0 | no | 3–5 days | low (P2P broken on this host) |
+
+| Round | Experiments | Expected | Time |
+|---|---|---|---|
+| A (same output) | 1 + 3 + 8 | TGS +1–3 % fresh, +10–40 % code work; long PP +1–2 % | ~1 day with release |
+| B (same output) | 2 + 9 | TGS +3–8 %, PP 0–5 % | ~1–1.5 days |
+| C (opt-in, output changes slightly) | 4 + 6 (+ 7) | TGS +5–10 %, PP +15–35 %, TTFT −15–25 % | ~2 days |
+| Big bet | 12 | TGS maybe +30–100 %, may fail | ~1 week |
+
+If A + B + C all work (INFERRED): 703 tokens ~115–125 / ~520–580 / ~1.25–1.35 s; 28k ~90–100 / ~2,500–2,850 /
+~10–11.5 s; 113k ~90–100 / ~2,700–3,100 / ~37–42 s.
+
 ## Open — Flash-Next (main engine)
 
 | ID | Idea | Area | Why (evidence) | Expected gain | Files likely touched | Status |

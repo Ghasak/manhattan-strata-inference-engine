@@ -114,6 +114,7 @@ GitHub. Rules: **[docs/manhattan/BRANCHING.md](docs/manhattan/BRANCHING.md)**.
 | [docs/manhattan/RELEASES.md](docs/manhattan/RELEASES.md) | release tracker: model, enhancements, ideas, files touched, measurements per version |
 | [docs/manhattan/IDEAS.md](docs/manhattan/IDEAS.md) | ideas tracker: open, done, rejected (with measurements) |
 | [docs/manhattan/BRANCHING.md](docs/manhattan/BRANCHING.md) | git-flow rules and how they are enforced |
+| [docs/manhattan/ENGINE_METHOD.md](docs/manhattan/ENGINE_METHOD.md) | the engine working method: who writes code, tests, measuring rules, rig safety, release and ship steps, new-model checklist |
 | [docs/manhattan/MAINTAINING.md](docs/manhattan/MAINTAINING.md) | workflow, taking in upstream releases, gates before a build goes live |
 | [docs/manhattan/README.md](docs/manhattan/README.md) | rig, build, run flags, new flags and kill switches, results, limits |
 | [docs/manhattan/design/](docs/manhattan/design/) | design notes of the pipelined prefill and the fast decode |

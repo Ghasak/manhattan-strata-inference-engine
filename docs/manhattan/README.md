@@ -1,7 +1,7 @@
 # Manhattan Strata — technical notes
 
 Fork statement and license: [`MANHATTAN.md`](../../MANHATTAN.md). How changes and upstream releases are taken in:
-[`MAINTAINING.md`](MAINTAINING.md). Design notes of the two largest patches: [`design/`](design/).
+[`MAINTAINING.md`](MAINTAINING.md), working method [`ENGINE_METHOD.md`](ENGINE_METHOD.md). Design notes of the two largest patches: [`design/`](design/).
 
 ## 1. The rig this fork is tuned for
 
