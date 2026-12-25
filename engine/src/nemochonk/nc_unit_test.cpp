@@ -2073,6 +2073,68 @@ static bool test_dsa_indexer_tile_parity() {
     return pass;
 }
 
+// I-016: the 16-keys-a-tile sparse prefill attention vs the old one-key kernel: T = 40 tokens, 16 heads x 256, 30,000 KV
+// rows, top-k 2048 index lists with some -1 (masked) entries and one row fully masked; NC_UT_MQA_BENCH=1 also times both.
+static bool test_mqa_lpk_parity() {
+    std::mt19937 rng(777);
+    const int T = 40, H = 16, D = 256, KV = 30000, TOPK = 2048;
+    std::normal_distribution<float> nd(0.0f, 1.0f);
+    std::vector<__nv_bfloat16> hq((size_t)T * H * D), hk((size_t)KV * D), hv((size_t)KV * D);
+    for (auto& x : hq) x = __float2bfloat16(nd(rng));
+    for (auto& x : hk) x = __float2bfloat16(nd(rng));
+    for (auto& x : hv) x = __float2bfloat16(nd(rng));
+    std::vector<int32_t> idx((size_t)T * TOPK);
+    for (int t = 0; t < T; ++t)
+        for (int i = 0; i < TOPK; ++i) {
+            int v = (int)(rng() % KV);
+            if (t == 3 || (rng() % 50) == 0) v = -1;   // t = 3: fully masked row
+            idx[(size_t)t * TOPK + i] = v;
+        }
+    __nv_bfloat16 *dq, *dk, *dv, *da, *db; int32_t* di;
+    cudaMalloc(&dq, hq.size() * 2); cudaMalloc(&dk, hk.size() * 2); cudaMalloc(&dv, hv.size() * 2);
+    cudaMalloc(&da, hq.size() * 2); cudaMalloc(&db, hq.size() * 2); cudaMalloc(&di, idx.size() * 4);
+    cudaMemcpy(dq, hq.data(), hq.size() * 2, cudaMemcpyHostToDevice);
+    cudaMemcpy(dk, hk.data(), hk.size() * 2, cudaMemcpyHostToDevice);
+    cudaMemcpy(dv, hv.data(), hv.size() * 2, cudaMemcpyHostToDevice);
+    cudaMemcpy(di, idx.data(), idx.size() * 4, cudaMemcpyHostToDevice);
+    nc_mqa_sparse_prefill_test(dq, dk, dv, di, TOPK, da, T, H, false, 0);
+    nc_mqa_sparse_prefill_test(dq, dk, dv, di, TOPK, db, T, H, true, 0);
+    const cudaError_t err = cudaDeviceSynchronize();
+    std::vector<__nv_bfloat16> a(hq.size()), b(hq.size());
+    cudaMemcpy(a.data(), da, a.size() * 2, cudaMemcpyDeviceToHost);
+    cudaMemcpy(b.data(), db, b.size() * 2, cudaMemcpyDeviceToHost);
+    double md = 0, mr = 0; bool masked_zero = true;
+    for (size_t i = 0; i < a.size(); ++i) {
+        const double x = __bfloat162float(a[i]), y = __bfloat162float(b[i]);
+        md = std::max(md, std::abs(x - y)); mr = std::max(mr, std::abs(x));
+        if (i / (H * D) == 3 && y != 0.0) masked_zero = false;
+    }
+    const bool ok = err == cudaSuccess && md <= 1e-2 * mr && masked_zero;
+    std::printf("[%s] MQA sparse prefill 16-key tiles (I-016) vs old kernel: max_abs=%.4g (max |ref| %.4g)%s\n",
+                ok ? "PASS" : "FAIL", md, mr, masked_zero ? "" : " masked row not zero");
+    if (std::getenv("NC_UT_MQA_BENCH")) {
+        const int TB = 1792;
+        std::vector<int32_t> bi((size_t)TB * TOPK);
+        for (auto& x : bi) x = (int)(rng() % KV);
+        int32_t* dbi; __nv_bfloat16 *dqb, *dob;
+        cudaMalloc(&dbi, bi.size() * 4); cudaMalloc(&dqb, (size_t)TB * H * D * 2); cudaMalloc(&dob, (size_t)TB * H * D * 2);
+        cudaMemcpy(dbi, bi.data(), bi.size() * 4, cudaMemcpyHostToDevice);
+        cudaMemset(dqb, 0, (size_t)TB * H * D * 2);
+        cudaEvent_t e0, e1; cudaEventCreate(&e0); cudaEventCreate(&e1);
+        for (int lp = 0; lp < 2; ++lp) {
+            nc_mqa_sparse_prefill_test(dqb, dk, dv, dbi, TOPK, dob, TB, H, lp != 0, 0);
+            cudaEventRecord(e0);
+            for (int i = 0; i < 3; ++i) nc_mqa_sparse_prefill_test(dqb, dk, dv, dbi, TOPK, dob, TB, H, lp != 0, 0);
+            cudaEventRecord(e1); cudaEventSynchronize(e1);
+            float ms = 0; cudaEventElapsedTime(&ms, e0, e1);
+            std::printf("[BENCH] MQA sparse prefill 1,792 tokens x 2,048 keys %s: %.2f ms\n", lp ? "16-key tiles (I-016)" : "old one-key        ", ms / 3);
+        }
+        cudaFree(dbi); cudaFree(dqb); cudaFree(dob);
+    }
+    cudaFree(dq); cudaFree(dk); cudaFree(dv); cudaFree(da); cudaFree(db); cudaFree(di);
+    return ok;
+}
+
 static bool test_dense_bf16_prefill_cache() {
     if (!nc_device_has_bf16_tc(0)) {
         std::printf("[PASS/CHECK] Dense BF16 Prefill Cache: skipped on sm_%d (< sm_80)\n", nc_device_sm_version(0));
@@ -3170,6 +3232,7 @@ int main() {
     ok &= test_mmproj_gguf();
     ok &= test_dsa_indexer_tc_parity();
     ok &= test_dsa_indexer_tile_parity();
+    ok &= test_mqa_lpk_parity();
     ok &= test_dense_bf16_prefill_cache();
     ok &= test_dsa_kv_quant_parity();
     ok &= test_mtp_spec_sampling_single_step();

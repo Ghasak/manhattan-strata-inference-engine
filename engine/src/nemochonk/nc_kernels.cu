@@ -3347,6 +3347,127 @@ k_mqa_attn_mqa16(const __nv_bfloat16* __restrict__ q,
     }
 }
 
+// I-016 (lead patch 2026-12-25): sparse MQA attention for prefill (T > 16) on cards without the tensor-core path, BF16 KV,
+// 16 heads x 256 dims. The k_mqa_attn_mqa16 loop above handles ONE key at a time per warp: a 5-step shuffle reduction, two
+// exps and an index load from global memory sit in one serial chain per key, so it runs far below the card's issue rate
+// (~39 ms per DSA layer per 1,792-token chunk on a P100 at 113k). Here a tile of 16 keys is scored at once: lane l takes
+// key l & 15 and half l >> 4 of the 256 dims (q in smem as fp32, K rows chunk-swizzled so the reads hit distinct banks),
+// one shuffle joins the halves, the online softmax is updated once per tile, and the P.V step broadcasts the 16
+// probabilities. The next tile's K / V rows and indices are loaded into registers during the math. Same online-softmax
+// math and exps (only the fp32 summation order differs). STRATA_NC_MQA_LPK=0 = the old kernel.
+__global__ void __launch_bounds__(512, 2) k_mqa_attn_lpk16(const __nv_bfloat16* __restrict__ q,
+                                                           const __nv_bfloat16* __restrict__ k_cache,
+                                                           const __nv_bfloat16* __restrict__ v_cache,
+                                                           const int32_t* __restrict__ sparse_idx, int topk,
+                                                           __nv_bfloat16* __restrict__ out, int n_heads) {
+    const int n_hg = n_heads >> 4;
+    const int t = blockIdx.x / n_hg, hg = blockIdx.x % n_hg;
+    const int tid = threadIdx.x, wid = tid >> 5, lane = tid & 31;
+    const int th = t * n_heads + hg * 16 + wid;
+    __shared__ __align__(16) float4 s_q[16][64];   // 16 heads x 256 fp32, pre-scaled by 1/16 (exact: power of two)
+    __shared__ __align__(16) uint4 s_k[16][32];    // 16 keys x 32 chunks of 8 bf16; chunk c of key j at (c + j) & 31
+    __shared__ __align__(16) uint4 s_v[16][32];
+    __shared__ int s_pos[16];
+    {
+        const uint4 qb = __ldg(reinterpret_cast<const uint4*>(q + (int64_t)th * 256) + lane);
+        const float2 a = nc_bf162_to_f32x2_dev(qb.x), b = nc_bf162_to_f32x2_dev(qb.y);
+        const float2 c = nc_bf162_to_f32x2_dev(qb.z), d = nc_bf162_to_f32x2_dev(qb.w);
+        const float sc = 1.0f / 16.0f;
+        s_q[wid][2 * lane]     = make_float4(a.x * sc, a.y * sc, b.x * sc, b.y * sc);
+        s_q[wid][2 * lane + 1] = make_float4(c.x * sc, c.y * sc, d.x * sc, d.y * sc);
+    }
+    const int32_t* sp_row = sparse_idx + (int64_t)t * topk;
+    const uint4 z4 = make_uint4(0, 0, 0, 0);
+    // loader: warp wid loads key wid of the tile (chunk = lane) for K and V
+    int p_ld = (wid < topk) ? __ldg(sp_row + wid) : -1;
+    uint4 pk = z4, pv = z4;
+    if (p_ld >= 0) {
+        pk = __ldg(reinterpret_cast<const uint4*>(k_cache + (int64_t)p_ld * 256) + lane);
+        pv = __ldg(reinterpret_cast<const uint4*>(v_cache + (int64_t)p_ld * 256) + lane);
+    }
+    const int key = lane & 15, half = lane >> 4;
+    float m_max = -FLT_MAX, l_sum = 0.0f;
+    float acc[8] = {0, 0, 0, 0, 0, 0, 0, 0};
+    for (int base = 0; base < topk; base += 16) {
+        __syncthreads();   // the previous tile's math is done with s_k / s_v / s_pos
+        s_k[wid][(lane + wid) & 31] = pk;
+        s_v[wid][(lane + wid) & 31] = pv;
+        if (lane == 0) s_pos[wid] = p_ld;
+        __syncthreads();
+        {
+            const int nb = base + 16 + wid;
+            p_ld = (nb < topk) ? __ldg(sp_row + nb) : -1;
+            pk = z4; pv = z4;
+            if (p_ld >= 0) {
+                pk = __ldg(reinterpret_cast<const uint4*>(k_cache + (int64_t)p_ld * 256) + lane);
+                pv = __ldg(reinterpret_cast<const uint4*>(v_cache + (int64_t)p_ld * 256) + lane);
+            }
+        }
+        const bool valid = s_pos[key] >= 0;
+        float s = 0.0f;
+        #pragma unroll
+        for (int c = 0; c < 16; ++c) {
+            const int chunk = half * 16 + c;
+            const uint4 kb = s_k[key][(chunk + key) & 31];
+            const float4 q0 = s_q[wid][2 * chunk], q1 = s_q[wid][2 * chunk + 1];
+            const float2 k01 = nc_bf162_to_f32x2_dev(kb.x), k23 = nc_bf162_to_f32x2_dev(kb.y);
+            const float2 k45 = nc_bf162_to_f32x2_dev(kb.z), k67 = nc_bf162_to_f32x2_dev(kb.w);
+            s = fmaf(q0.x, k01.x, s); s = fmaf(q0.y, k01.y, s); s = fmaf(q0.z, k23.x, s); s = fmaf(q0.w, k23.y, s);
+            s = fmaf(q1.x, k45.x, s); s = fmaf(q1.y, k45.y, s); s = fmaf(q1.z, k67.x, s); s = fmaf(q1.w, k67.y, s);
+        }
+        s += __shfl_xor_sync(0xFFFFFFFFu, s, 16);
+        s = valid ? s : -FLT_MAX;
+        float tm = s;
+        #pragma unroll
+        for (int off = 8; off > 0; off >>= 1) tm = fmaxf(tm, __shfl_xor_sync(0xFFFFFFFFu, tm, off));
+        const float new_max = fmaxf(m_max, tm);
+        if (new_max == -FLT_MAX) continue;   // every key so far masked (uniform in the warp)
+        const float alpha = (m_max == -FLT_MAX) ? 0.0f : __expf(m_max - new_max);
+        const float p = valid ? __expf(s - new_max) : 0.0f;
+        float ps = p;
+        #pragma unroll
+        for (int off = 8; off > 0; off >>= 1) ps += __shfl_xor_sync(0xFFFFFFFFu, ps, off);
+        l_sum = fmaf(l_sum, alpha, ps);
+        #pragma unroll
+        for (int i = 0; i < 8; ++i) acc[i] *= alpha;
+        #pragma unroll
+        for (int j = 0; j < 16; ++j) {
+            const float pj = __shfl_sync(0xFFFFFFFFu, p, j);
+            const uint4 vb = s_v[j][(lane + j) & 31];
+            const float2 v01 = nc_bf162_to_f32x2_dev(vb.x), v23 = nc_bf162_to_f32x2_dev(vb.y);
+            const float2 v45 = nc_bf162_to_f32x2_dev(vb.z), v67 = nc_bf162_to_f32x2_dev(vb.w);
+            acc[0] = fmaf(pj, v01.x, acc[0]); acc[1] = fmaf(pj, v01.y, acc[1]);
+            acc[2] = fmaf(pj, v23.x, acc[2]); acc[3] = fmaf(pj, v23.y, acc[3]);
+            acc[4] = fmaf(pj, v45.x, acc[4]); acc[5] = fmaf(pj, v45.y, acc[5]);
+            acc[6] = fmaf(pj, v67.x, acc[6]); acc[7] = fmaf(pj, v67.y, acc[7]);
+        }
+        m_max = new_max;
+    }
+    const float inv_l = (l_sum > 0.0f) ? (1.0f / l_sum) : 0.0f;
+    uint4 ob;
+    ob.x = nc_f32x2_to_bf162_bits(acc[0] * inv_l, acc[1] * inv_l);
+    ob.y = nc_f32x2_to_bf162_bits(acc[2] * inv_l, acc[3] * inv_l);
+    ob.z = nc_f32x2_to_bf162_bits(acc[4] * inv_l, acc[5] * inv_l);
+    ob.w = nc_f32x2_to_bf162_bits(acc[6] * inv_l, acc[7] * inv_l);
+    reinterpret_cast<uint4*>(out + (int64_t)th * 256)[lane] = ob;
+}
+
+void nc_mqa_sparse_prefill_test(const __nv_bfloat16* q, const __nv_bfloat16* k_cache, const __nv_bfloat16* v_cache,
+                                const int32_t* sparse_idx, int topk, __nv_bfloat16* out, int T, int n_heads, bool lpk,
+                                cudaStream_t stream) {
+    if (lpk) k_mqa_attn_lpk16<<<T * (n_heads >> 4), 512, 0, stream>>>(q, k_cache, v_cache, sparse_idx, topk, out, n_heads);
+    else k_mqa_attn_mqa16<NcKvType::BF16><<<dim3(T * (n_heads >> 4), 1), 512, 0, stream>>>(
+        q, k_cache, v_cache, sparse_idx, topk, out, nullptr, nullptr, 0, n_heads, 1);
+}
+
+bool nc_mqa_lpk_enabled() {
+    static const bool on = [] {
+        const char* e = std::getenv("STRATA_NC_MQA_LPK");
+        return !(e != nullptr && e[0] == '0');
+    }();
+    return on;
+}
+
 template <NcKvType KV>
 __device__ __forceinline__ float d_load_kv_elem(const void* cache, int kv_pos, int d, int head_dim) {
     if constexpr (KV == NcKvType::BF16) {
@@ -3652,6 +3773,13 @@ void nc_mqa_attention(const __nv_bfloat16* q,
 #else
     (void)use_tc;
 #endif
+    if (head_dim == 256 && (n_heads & 15) == 0 && sparse_idx != nullptr && kv_type == NcKvType::BF16 && T > 16 &&
+        nc_mqa_lpk_enabled()) {   // I-016: prefill sparse attention, 16 keys a tile
+        k_mqa_attn_lpk16<<<T * (n_heads >> 4), 512, 0, stream>>>(
+            q, static_cast<const __nv_bfloat16*>(k_cache), static_cast<const __nv_bfloat16*>(v_cache),
+            sparse_idx, topk, out, n_heads);
+        return;
+    }
     if (head_dim == 256 && (n_heads & 15) == 0) {
         int n_splits = 1;
         if (T <= 8) n_splits = 32;  // nc-fastmtp: one split count for every row of a decode window, so a row gives the bits it gives alone (T == 1)
