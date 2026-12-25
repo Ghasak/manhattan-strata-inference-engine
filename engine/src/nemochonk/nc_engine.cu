@@ -6266,9 +6266,30 @@ bool NcEngine::has_mmproj() const {
 }
 
 bool NcEngine::encode_image_file(const std::string& path, std::vector<uint16_t>& out_bf16,
-                                 int& out_tokens, std::string& err) const {
+                                 int& out_tokens, std::string& err, int dev) const {
     if (!has_mmproj()) { err = "mmproj not loaded (pass --mmproj PATH)"; return false; }
-    return impl_->mmproj.encode_image_file(path, out_bf16, out_tokens, err);
+    return impl_->mmproj.encode_image_file(path, out_bf16, out_tokens, err, dev);
+}
+
+// FIX-01: devices that can run a full-size image encode now (enough free VRAM), most free memory first. Several images
+// of one request are encoded at the same time, one device each. Empty -> encode on the load device.
+std::vector<int> NcEngine::image_encode_devices() const {
+    std::vector<std::pair<size_t, int>> c;
+    if (!has_mmproj()) return {};
+    const size_t need = impl_->mmproj.encode_vram_bytes();
+    int cur = 0;
+    cudaGetDevice(&cur);
+    for (int d : opts_.gpu_ids) {
+        size_t fb = 0, tb = 0;
+        if (cudaSetDevice(d) != cudaSuccess || cudaMemGetInfo(&fb, &tb) != cudaSuccess) continue;
+        const size_t keep = (size_t)(opts_.vram_reserve_gib * 1024.0 * 1024.0 * 1024.0) + (256ULL << 20);
+        if (fb > need + keep) c.push_back({fb, d});
+    }
+    cudaSetDevice(cur);
+    std::sort(c.begin(), c.end(), [](const auto& a, const auto& b) { return a.first > b.first; });
+    std::vector<int> out;
+    for (const auto& e : c) out.push_back(e.second);
+    return out;
 }
 
 bool NcEngine::encode_image_url(const std::string& url, std::vector<uint16_t>& out_bf16,
