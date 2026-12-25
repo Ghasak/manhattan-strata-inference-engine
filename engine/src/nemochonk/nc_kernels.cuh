@@ -131,7 +131,19 @@ struct NcLinearWeight {
     int            N      = 0;
     int            K      = 0;
     bool           is_fp8 = false;        // kept in sync with qtype == FP8_B32 for unit tests
+    // I-038: optional Q8_0 column-layout COPY (q[K][N] int8 + d[K/32][N] fp16) for down projections fed by relu^2, used by
+    // decode / verify (M <= 4) on sm < 80 to skip the zero input columns; q8t_part = per-card partial-sum scratch.
+    uint8_t*       q8t      = nullptr;
+    float*         q8t_part = nullptr;
 };
+
+// I-038 (lead patch 2026-12-25): relu^2 zero skip for Q8_0 down projections (dense FFN w2, shared expert w2) in decode /
+// verify. Builds the column copy of W (row-layout Q8_0, N x K) into dst (N * K * 34 / 32 bytes). STRATA_NC_Q8T=0 = off.
+bool nc_q8t_enabled();
+size_t nc_q8t_bytes(int N, int K);
+size_t nc_q8t_part_floats();   // scratch floats one card needs (max splits x 4 tokens x N_MAX)
+bool nc_q8t_shape_ok(const NcLinearWeight& W);
+void nc_q8t_build(const NcLinearWeight& W, uint8_t* dst, cudaStream_t stream);
 
 // Dispatch ANY NcLinearWeight type (optional pre-quantized Q8_1 activation image A_act_img + scratch act_scratch)
 void nc_linear(cublasHandle_t handle,

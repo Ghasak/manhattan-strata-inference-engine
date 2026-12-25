@@ -719,6 +719,87 @@ static void fill_valid_kquant(NcQuantType qt, uint8_t* dst, int rows, int K, std
     }
 }
 
+// I-038: Q8_0 down projection through the column copy (zero skip) vs a CPU double reference, for the shared-expert and the
+// dense-FFN shapes (N 3072, K 4096 / 12288), M = 1..4, inputs like a relu^2 output (~80 % exact zeros, one column zero for
+// one token only). NC_UT_Q8T_BENCH=1 also times the column copy against the row kernels (us per call).
+static bool test_q8t_down_parity() {
+    std::mt19937 rng(9001);
+    bool ok = true;
+    const bool bench = std::getenv("NC_UT_Q8T_BENCH") != nullptr;
+    for (int K : {4096, 12288}) {
+        const int N = 3072, nb = K / 32;
+        std::vector<uint8_t> w((size_t)N * nb * 34);
+        std::vector<float> wf((size_t)N * K);
+        for (int n = 0; n < N; ++n)
+            for (int b = 0; b < nb; ++b) {
+                uint8_t* blk = w.data() + ((size_t)n * nb + b) * 34;
+                const float dscale = 0.0005f + 0.0001f * (float)(rng() % 64);
+                const uint16_t h = ut_f32_to_f16(dscale);
+                blk[0] = (uint8_t)(h & 0xFF); blk[1] = (uint8_t)(h >> 8);
+                __half hh; std::memcpy(&hh, &h, 2);
+                const float dq = __half2float(hh);
+                for (int c = 0; c < 32; ++c) {
+                    const int8_t qv = (int8_t)((int)(rng() % 255) - 127);
+                    blk[2 + c] = (uint8_t)qv;
+                    wf[(size_t)n * K + b * 32 + c] = dq * (float)qv;
+                }
+            }
+        uint8_t *dw, *dcol; float* dpart; __nv_bfloat16 *dx, *dc;
+        cudaMalloc(&dw, w.size()); cudaMalloc(&dcol, nc_q8t_bytes(N, K)); cudaMalloc(&dpart, nc_q8t_part_floats() * 4);
+        cudaMalloc(&dx, (size_t)4 * K * 2); cudaMalloc(&dc, (size_t)4 * N * 2);
+        cudaMemcpy(dw, w.data(), w.size(), cudaMemcpyHostToDevice);
+        NcLinearWeight W{}; W.qtype = NcQuantType::Q8_0; W.raw = dw; W.N = N; W.K = K;
+        const bool shape = nc_q8t_shape_ok(W);
+        nc_q8t_build(W, dcol, 0);
+        NcLinearWeight Wt = W; Wt.q8t = dcol; Wt.q8t_part = dpart;
+        for (int M = 1; M <= 4; ++M) {
+            std::vector<__nv_bfloat16> x((size_t)M * K);
+            std::vector<float> xf((size_t)M * K);
+            std::uniform_real_distribution<float> u(0.0f, 1.0f);
+            for (int i = 0; i < M * K; ++i) {
+                const float v = u(rng) < 0.8f ? 0.0f : u(rng) * 3.0f;
+                x[i] = __float2bfloat16(v); xf[i] = __bfloat162float(x[i]);
+            }
+            cudaMemcpy(dx, x.data(), x.size() * 2, cudaMemcpyHostToDevice);
+            nc_linear(nullptr, dx, Wt, dc, M, nullptr, 0, nullptr, nullptr, 0);
+            const cudaError_t err = cudaDeviceSynchronize();
+            std::vector<__nv_bfloat16> c((size_t)M * N);
+            cudaMemcpy(c.data(), dc, c.size() * 2, cudaMemcpyDeviceToHost);
+            double md = 0, mr = 0, dot = 0, na = 0, nbb = 0;
+            for (int m = 0; m < M; ++m)
+                for (int n = 0; n < N; ++n) {
+                    double ref = 0;
+                    for (int k = 0; k < K; ++k) ref += (double)wf[(size_t)n * K + k] * xf[(size_t)m * K + k];
+                    const double g = __bfloat162float(c[(size_t)m * N + n]);
+                    md = std::max(md, std::abs(g - ref)); mr = std::max(mr, std::abs(ref));
+                    dot += g * ref; na += g * g; nbb += ref * ref;
+                }
+            const double cs = dot / (std::sqrt(na * nbb) + 1e-30);
+            const bool good = shape && err == cudaSuccess && cs > 0.99999 && md <= 8e-3 * mr;   // bf16 output rounding
+            std::printf("[%s] Q8_0 column copy down (I-038) K=%d M=%d: cos=%.7f max_abs=%.4g (max |ref| %.4g)\n",
+                        good ? "PASS" : "FAIL", K, M, cs, md, mr);
+            ok &= good;
+            if (bench && (M == 1 || M == 3)) {
+                cudaEvent_t e0, e1; cudaEventCreate(&e0); cudaEventCreate(&e1);
+                for (int pass = 0; pass < 2; ++pass) {
+                    const NcLinearWeight& Wb = pass ? Wt : W;
+                    uint8_t* act = nullptr; cudaMalloc(&act, (size_t)4 * K * 2);
+                    for (int i = 0; i < 10; ++i) nc_linear(nullptr, dx, Wb, dc, M, nullptr, 0, nullptr, act, 0);
+                    cudaEventRecord(e0);
+                    for (int i = 0; i < 200; ++i) nc_linear(nullptr, dx, Wb, dc, M, nullptr, 0, nullptr, act, 0);
+                    cudaEventRecord(e1); cudaEventSynchronize(e1);
+                    float ms = 0; cudaEventElapsedTime(&ms, e0, e1);
+                    std::printf("[BENCH] Q8_0 down K=%d M=%d %s: %7.1f us/call\n", K, M, pass ? "column (I-038)" : "row           ",
+                                1000.0 * ms / 200);
+                    cudaFree(act);
+                }
+            }
+        }
+        cudaFree(dw); cudaFree(dcol); cudaFree(dpart); cudaFree(dx); cudaFree(dc);
+    }
+    return ok;
+}
+
 static bool test_kquant_cuda_and_cpu_parity() {
     std::mt19937 rng(202607);
     std::uniform_real_distribution<float> dist(-1.0f, 1.0f);
@@ -3145,6 +3226,7 @@ int main() {
     ok &= test_mxfp4_cpu_gpu_parity();
     ok &= test_grouped_gpu_vs_cpu_mxfp4();
     ok &= test_tile_grouped_gpu_vs_cpu_mxfp4();
+    ok &= test_q8t_down_parity();
     ok &= test_gdp_recurrence_parity();
     ok &= test_gdp_warp_fast_paths();
     ok &= test_gdp_wy_prefill_parity();
