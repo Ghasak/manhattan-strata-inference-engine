@@ -5,6 +5,7 @@
 #include "nc_elastic.hpp"
 #define NC_MMPROJ_STB_IMPL
 #include "nc_mmproj.hpp"
+#include "nc_lookup_gate.hpp"
 #include "strata/spec/suffix_drafter.hpp"
 
 #include <algorithm>
@@ -1286,6 +1287,7 @@ struct NcEngine::Impl {
     double mtp_accept_ema = 0.70;
     int mtp_eff_depth = 3;
     int mtp_cooldown = 0;
+    NcLookupGate lgate;   // I-021: copy-draft cost gate (step_mtp_impl)
 
     void sync_suffix_and_append(const std::vector<int>& committed, int pending_token) {
         if (!suffix_drafter) return;
@@ -4893,8 +4895,14 @@ bool NcEngine::load(const NcEngineOpts& opts, std::string& err) {
     }
 
     impl_->cpu_pool = std::make_unique<CpuMxfp4Pool>(opts.cpu_threads);
-    if (opts.lookup_min_match > 0) {
-        const int min_m = std::max(3, opts.lookup_min_match);
+    // I-021 (ours): with MTP on, the copy (lookup) drafter is on by default behind the cost gate in step_mtp_impl.
+    // STRATA_NC_LOOKUP_GATE=0: old behaviour (lookup only with --lookup N, used whenever it matches).
+    if (opts_.lookup_min_match == 0 && opts_.load_mtp && cfg_.has_mtp && NcLookupGate::enabled()) {
+        opts_.lookup_min_match = 3;
+        if (!opts.quiet) std::fprintf(stderr, "[nc] lookup drafts: on (cost gate; STRATA_NC_LOOKUP_GATE=0 turns it off)\n");
+    }
+    if (opts_.lookup_min_match > 0) {
+        const int min_m = std::max(3, opts_.lookup_min_match);
         impl_->suffix_drafter = std::make_unique<strata::spec::SuffixDrafter>(
             min_m, 32, (size_t)std::max(opts.max_ctx, 16384));
         impl_->suffix_drafter->configure_from_env();
@@ -4955,6 +4963,7 @@ void NcEngine::reset_state() {
     impl_->mtp_accept_ema = 0.70;
     impl_->mtp_eff_depth = opts_.mtp_depth;
     impl_->mtp_cooldown = 0;
+    impl_->lgate.forget_timing();
     for (int b = 0; b < (int)impl_->blocks.size(); ++b) {
         const auto& bw = impl_->blocks[(size_t)b];
         auto& g = impl_->gpus[(size_t)bw.gpu_slot];
@@ -5189,6 +5198,7 @@ int NcEngine::reuse_prefix(const int* token_ids, int prompt_len, std::string& er
     impl_->mtp_accept_ema = 0.70;
     impl_->mtp_eff_depth = opts_.mtp_depth;
     impl_->mtp_cooldown = 0;
+    impl_->lgate.forget_timing();
     return best->pos;
 }
 
@@ -5949,6 +5959,9 @@ bool NcEngine::step_mtp_sample(int last_token, int depth, const NcSamplingParams
 bool NcEngine::step_mtp_impl(int last_token, int depth, const NcSamplingParams* sp, std::mt19937_64* rng,
                              std::vector<int>& out_tokens, std::string& err) {
     out_tokens.clear();
+    NcLookupGate& lkg = impl_->lgate;
+    const bool gate = NcLookupGate::enabled();
+    if (gate) lkg.step_begin(std::chrono::steady_clock::now());
     depth = std::min(depth, std::min(5, std::max(0, opts_.max_ctx - cur_pos_ - 1))); // history holds up to 1 + 5 = 6 positions
     const bool have_lookup = (impl_->suffix_drafter && opts_.lookup_min_match > 0 &&
                               nc_max_verify_drafts(opts_.lookup_max_t, opts_.max_chunk) >= 1);
@@ -5966,13 +5979,14 @@ bool NcEngine::step_mtp_impl(int last_token, int depth, const NcSamplingParams* 
     if ((!impl_->mtp.loaded || req_depth <= 0) && !have_lookup) {
         int nxt = 0;
         if (sp) {
-            std::vector<float> lg;
-            if (!forward_tokens(&last_token, 1, true, &lg, nullptr, err)) return false;
-            nxt = nc_sample_logits(lg.data(), (int)lg.size(), *sp, *rng);
+            std::vector<float> lgt;
+            if (!forward_tokens(&last_token, 1, true, &lgt, nullptr, err)) return false;
+            nxt = nc_sample_logits(lgt.data(), (int)lgt.size(), *sp, *rng);
         } else if (!forward_tokens(&last_token, 1, false, nullptr, &nxt, err)) {
             return false;
         }
         out_tokens.push_back(nxt);
+        if (gate) lkg.step_end(0, 1);
         return true;
     }
 
@@ -5990,9 +6004,19 @@ bool NcEngine::step_mtp_impl(int last_token, int depth, const NcSamplingParams* 
         impl_->sync_suffix_and_append(active_tokens_, last_token);
         const int max_l = std::clamp(nc_max_verify_drafts(opts_.lookup_max_t, opts_.max_chunk), 1, 5);
         int32_t lbuf[5] = {};
-        const int ln = impl_->suffix_drafter->propose(max_l, lbuf);
+        int ln = impl_->suffix_drafter->propose(max_l, lbuf);
         const int min_accept_len = (impl_->mtp.loaded && depth >= 2) ? 2 : 1;
         if (ln >= min_accept_len && saved_pos + 1 + ln < opts_.max_ctx) {
+            if (gate) {   // I-021: verify the copy only when it beats the MTP (or plain) step in expected tokens per ms
+                const int alt_depth = impl_->mtp.loaded ? std::max(0, req_depth) : 0;
+                const int n = lkg.pick(ln, impl_->suffix_drafter->last_match(), alt_depth, min_accept_len);
+                if (n < min_accept_len) { ln = 0; stats_.lookup_gated += 1; }
+                else ln = n;
+            }
+        } else {
+            ln = 0;
+        }
+        if (ln > 0) {
             draft_ids.reserve((size_t)ln);
             for (int i = 0; i < ln; ++i) draft_ids.push_back((int)lbuf[i]);
             used_lookup = true;
@@ -6003,13 +6027,14 @@ bool NcEngine::step_mtp_impl(int last_token, int depth, const NcSamplingParams* 
         if (!impl_->mtp.loaded || req_depth <= 0) {
             int nxt = 0;
             if (sp) {
-                std::vector<float> lg;
-                if (!forward_tokens(&last_token, 1, true, &lg, nullptr, err)) return false;
-                nxt = nc_sample_logits(lg.data(), (int)lg.size(), *sp, *rng);
+                std::vector<float> lgt;
+                if (!forward_tokens(&last_token, 1, true, &lgt, nullptr, err)) return false;
+                nxt = nc_sample_logits(lgt.data(), (int)lgt.size(), *sp, *rng);
             } else if (!forward_tokens(&last_token, 1, false, nullptr, &nxt, err)) {
                 return false;
             }
             out_tokens.push_back(nxt);
+            if (gate) lkg.step_end(0, 1);
             return true;
         }
         // 1. Draft `req_depth` tokens sequentially using 1-layer MTP head
@@ -6156,6 +6181,10 @@ bool NcEngine::step_mtp_impl(int last_token, int depth, const NcSamplingParams* 
         }
     }
 
+    if (gate) {
+        lkg.observe(used_lookup ? lkg.bucket : NcLookupGate::MTP, (int)draft_ids.size(), accepted);
+        lkg.step_end(used_lookup ? 1 : 0, Vlen);
+    }
     if (used_lookup) {
         impl_->suffix_drafter->observe((int)draft_ids.size(), accepted);
         stats_.lookup_drafted += (uint64_t)draft_ids.size();

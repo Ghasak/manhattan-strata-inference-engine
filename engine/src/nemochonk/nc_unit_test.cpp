@@ -7,6 +7,7 @@
 #include "nc_mmproj.hpp"
 #include "nc_tekken.hpp"
 #include "nc_http_server.hpp"
+#include "nc_lookup_gate.hpp"
 #include "ncx/ncx_gdp_halo_plan.hpp"
 
 #include <algorithm>
@@ -3598,11 +3599,49 @@ static bool test_decode_serve_path() {
     return ok;
 }
 
+// I-021: the lookup cost gate picks the option with the most expected tokens per ms, learns from outcomes, keeps probing.
+static bool test_lookup_gate() {
+    bool ok = true;
+    NcLookupGate g;
+    // no measurements: a long copy (match 30) beats MTP depth 2; a short one (match 3) does not
+    ok = ok && g.pick(5, 30, 2, 2) == 5;
+    ok = ok && g.pick(5, 3, 2, 2) == 0;
+    // measured costs: lookup 6-row steps cost 3x an MTP step -> even a long copy loses
+    NcLookupGate h;
+    h.cost_ms[0][3] = 30.0; h.have[0][3] = true;
+    h.cost_ms[1][6] = 90.0; h.have[1][6] = true;
+    h.cost_ms[1][3] = 85.0; h.have[1][3] = true;
+    h.cost_ms[1][4] = 87.0; h.have[1][4] = true;
+    h.cost_ms[1][5] = 88.0; h.have[1][5] = true;
+    ok = ok && h.pick(5, 30, 2, 2) == 0;
+    // learning: a long-match bucket that keeps failing is turned down, but tried again every 16th offer
+    NcLookupGate f;
+    for (int i = 0; i < 40; ++i) f.observe(NcLookupGate::bucket_of(30), 5, 0);
+    for (int i = 0; i < 40; ++i) f.observe(NcLookupGate::MTP, 2, 2);
+    int tried = 0;
+    for (int i = 0; i < 32; ++i) tried += f.pick(5, 30, 2, 2) > 0;
+    ok = ok && tried == 2;
+    // timing: a step is charged from its start to the next step's start; a long gap is dropped
+    NcLookupGate t;
+    const auto t0 = std::chrono::steady_clock::now();
+    t.step_begin(t0); t.step_end(1, 6);
+    t.step_begin(t0 + std::chrono::milliseconds(40));
+    ok = ok && t.have[1][6] && std::fabs(t.cost_ms[1][6] - 40.0) < 1e-6;
+    t.step_end(0, 3);
+    t.step_begin(t0 + std::chrono::milliseconds(2000));
+    ok = ok && !t.have[0][3];
+    // expected tokens: p = 1 -> k + 1; p = 0 -> 1
+    ok = ok && std::fabs(NcLookupGate::expect(1.0, 5) - 6.0) < 1e-9 && std::fabs(NcLookupGate::expect(0.0, 5) - 1.0) < 1e-9;
+    std::printf("[%s] Lookup cost gate (pick, learn, probe, timing): %s\n", ok ? "PASS/CHECK" : "FAIL", ok ? "OK" : "FAIL");
+    return ok;
+}
+
 int main() {
     if (std::getenv("NC_UT_W2T_BENCH")) { bench_w2t_decode(); return 0; }
     std::setvbuf(stdout, nullptr, _IONBF, 0);
     bool ok = true;
     ok &= test_auto_cpu_threads();
+    ok &= test_lookup_gate();
     ok &= test_f32_to_bf16_cpu();
     ok &= test_mxfp4_cpu_gpu_parity();
     ok &= test_grouped_gpu_vs_cpu_mxfp4();
