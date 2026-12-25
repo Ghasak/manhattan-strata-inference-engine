@@ -4835,6 +4835,53 @@ bool NcEngine::load(const NcEngineOpts& opts, std::string& err) {
         }
     }
 
+    // I-038: Q8_0 column copies of the relu^2-fed down projections (dense FFN w2, shared expert w2) on cards without the
+    // tensor-core path, in leftover VRAM (same reserve rule as the BF16 cache above); decode / verify then skip the zero
+    // input columns. The row-layout weights stay for prefill. STRATA_NC_Q8T=0 = off.
+    if (nc_q8t_enabled()) {
+        for (int gi = 0; gi < n_gpus; ++gi) {
+            auto& g = impl_->gpus[(size_t)gi];
+            if (g.has_bf16_tc || nc_tc_ok(g.sm_version)) continue;
+            NC_CUDA_CHECK(cudaSetDevice(g.dev_id));
+            size_t fb = 0, tb = 0;
+            cudaMemGetInfo(&fb, &tb);
+            const size_t keep_b = std::max<size_t>(256ULL << 20, (size_t)(opts.vram_reserve_gib * 1024.0 * 1024.0 * 1024.0));
+            size_t budget_b = (fb > keep_b) ? (fb - keep_b) : 0;
+            const size_t part_b = nc_q8t_part_floats() * sizeof(float);
+            if (budget_b < part_b + (16ULL << 20)) continue;
+            std::string perr;
+            float* part = g.dev_alloc<float>(nc_q8t_part_floats(), perr);
+            if (!part) continue;
+            budget_b -= part_b;
+            int cnt = 0;
+            size_t bytes_all = 0;
+            auto add = [&](NcLinearWeight& w) {
+                if (w.q8t != nullptr || !nc_q8t_shape_ok(w)) return;
+                const size_t bytes = nc_q8t_bytes(w.N, w.K);
+                if (bytes > budget_b) return;
+                std::string cerr;
+                uint8_t* p = g.dev_alloc<uint8_t>(bytes, cerr);
+                if (!p) { budget_b = 0; return; }
+                nc_q8t_build(w, p, g.stream);
+                w.q8t = p;
+                w.q8t_part = part;
+                budget_b -= bytes;
+                bytes_all += bytes;
+                cnt++;
+            };
+            for (auto& bw : impl_->blocks) {
+                if (bw.gpu_slot != gi) continue;
+                if (bw.spec.ffn == FfnKind::DENSE) add(bw.dense.w2);
+                else add(bw.moe.shared_w2);
+            }
+            NC_CUDA_CHECK(cudaStreamSynchronize(g.stream));
+            if (!opts.quiet) {
+                std::fprintf(stderr, "[nc]   GPU %d: Q8_0 column copies (I-038) = %d down projections (%.2f GiB)\n",
+                             g.dev_id, cnt, (double)(bytes_all + part_b) / (1024.0 * 1024.0 * 1024.0));
+            }
+        }
+    }
+
     impl_->cpu_pool = std::make_unique<CpuMxfp4Pool>(opts.cpu_threads);
     if (opts.lookup_min_match > 0) {
         const int min_m = std::max(3, opts.lookup_min_match);
