@@ -5961,11 +5961,13 @@ bool NcEngine::step_mtp_impl(int last_token, int depth, const NcSamplingParams* 
     out_tokens.clear();
     NcLookupGate& lkg = impl_->lgate;
     const bool gate = NcLookupGate::enabled();
-    if (gate) lkg.step_begin(std::chrono::steady_clock::now());
     depth = std::min(depth, std::min(5, std::max(0, opts_.max_ctx - cur_pos_ - 1))); // history holds up to 1 + 5 = 6 positions
     const bool have_lookup = (impl_->suffix_drafter && opts_.lookup_min_match > 0 &&
                               nc_max_verify_drafts(opts_.lookup_max_t, opts_.max_chunk) >= 1);
     depth = nc_max_verify_drafts(depth, opts_.max_chunk);   // --chunk 1: 0, plain decode
+    // history sync first: after a long prompt the first append is host work, not part of the step the gate times
+    if (have_lookup) impl_->sync_suffix_and_append(active_tokens_, last_token);
+    if (gate) lkg.step_begin(std::chrono::steady_clock::now());
     int req_depth = depth;
     if (opts_.mtp_adaptive && impl_->mtp.loaded && depth > 1) {
         req_depth = std::clamp(impl_->mtp_eff_depth, 0, depth);
@@ -6001,7 +6003,6 @@ bool NcEngine::step_mtp_impl(int last_token, int depth, const NcSamplingParams* 
     std::vector<int> draft_ids;
     bool used_lookup = false;
     if (have_lookup) {
-        impl_->sync_suffix_and_append(active_tokens_, last_token);
         const int max_l = std::clamp(nc_max_verify_drafts(opts_.lookup_max_t, opts_.max_chunk), 1, 5);
         int32_t lbuf[5] = {};
         int ln = impl_->suffix_drafter->propose(max_l, lbuf);
