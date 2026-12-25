@@ -25,17 +25,6 @@
 
 namespace strata::nemochonk {
 
-// Short-prompt tuning (lead patch 2026-12-25): the tiled prefill expert kernel (I-006) computes full 64-token tiles, so with
-// few tokens per expert most of its math is padding. Use it only when the chunk gives at least STRATA_NC_TILE_MIN_TPE tokens
-// per expert on average (T * K / E; default 0 = the old rule, T >= 32 only).
-static bool nc_tile_rows_ok(int T, int K, int E) {
-    static const int min_tpe = [] {
-        const char* e = std::getenv("STRATA_NC_TILE_MIN_TPE");
-        return (e != nullptr && e[0] != '\0') ? std::atoi(e) : 0;
-    }();
-    return T >= 32 && (long long)T * K >= (long long)min_tpe * E;
-}
-
 // Tensor-core (nvcuda::wmma) kernels exist only for NVIDIA sm_80+. HIP reports gfx906 as "sm_90" (major 9), so a plain
 // sm_version >= 80 check would select kernels that are compiled out (empty bodies) on HIP: always false there.
 static inline bool nc_tc_ok(int sm) {
@@ -2917,7 +2906,7 @@ struct NcEngine::Impl {
             const size_t base_gpu_g = (cfg.expert_latent_dim > 1024) ? 4 : 8;
             // 64-token groups for the tensor-core kernels (sm >= 80) and for the tiled fp32 kernels (I-006, sm < 80); the
             // grouped call below passes use_tc / use_tile from the same conditions, so group size and kernel always match.
-            const bool tile_gpu = nc_tile_rows_ok(T, K, E) && !nc_tc_ok(g.sm_version) && nc_mxfp4_tile_enabled() && mxfp4_tc_shape;
+            const bool tile_gpu = T >= 32 && !nc_tc_ok(g.sm_version) && nc_mxfp4_tile_enabled() && mxfp4_tc_shape;
             const size_t max_gpu_g  = (T >= 32 && (nc_tc_ok(g.sm_version) || tile_gpu) && mxfp4_tc_shape) ? 64 : base_gpu_g;
             const size_t max_peer_g = (T >= 32 && peer.active() && nc_tc_ok(peer.sm_version) && mxfp4_tc_shape) ? 64 : base_gpu_g;
 
@@ -3239,8 +3228,7 @@ struct NcEngine::Impl {
                     dg_toks, dg_wts, g.d_moe_inter, g.d_latent_accum,
                     L, I, cfg.clamp_scale, g.stream,
                     (T >= 32 && nc_tc_ok(g.sm_version) && mx),
-                    (nc_tile_rows_ok(T, cfg.num_experts_per_tok, cfg.num_experts) && !nc_tc_ok(g.sm_version) &&
-                     nc_mxfp4_tile_enabled() && mx));   // = tile_gpu of the plan
+                    (T >= 32 && !nc_tc_ok(g.sm_version) && nc_mxfp4_tile_enabled() && mx));   // = tile_gpu of the plan
             }
         }
 
@@ -3473,21 +3461,23 @@ struct NcEngine::Impl {
 // --prefill-pipe chunk plan, ported from the main engine's Prefill::pipeline_chunk (v0.2.23 prefill.cpp:3598-3677):
 // a stage-chunk costs b + a*C, so k chunks of C tokens over S stages take about (k + S - 1)(b + a*C) = a * [k*r + n +
 // (S - 1)(r + C)] with r = b/a. Tries every chunk count from the fewest the buffers allow, each chunk on the 256-token
-// grid and at least 512, and keeps the cheapest chunk only when it beats the buffers' chunk by 3%. r was fitted on the
-// 6-card rig (chunk A/B of the pipelined prefill at 7,210 / 28,302 tokens): b ~ 41 ms per stage-chunk, a ~ 0.67
-// ms/token -> r ~ 62 tokens. STRATA_PF_PIPE_R overrides r (0: no plan, the buffers' chunk).
+// grid and at least the floor, and keeps the cheapest chunk only when it beats the buffers' chunk by 3%. r was first fitted
+// on the 6-card rig at 62 tokens (v0.0.1 kernels). Re-fitted 2026-12-25 for the tiled prefill kernels (I-006, I-016, I-001,
+// which cost more per chunk and less per token): r sweep 62 / 120 / 200 / 350 / 600 / 1000 / 2000 x floor 256 / 512 at
+// 703 / 2,048 / 7,210 / 28,302 / 113,112 tokens -> r = 600, floor 256 (28k 1,781 -> 2,392 tok/s, 703 407 -> 463).
+// STRATA_PF_PIPE_R overrides r (0: no plan, the buffers' chunk); STRATA_PF_PIPE_FLOOR the floor.
 static int64_t nc_pipe_ratio() {
     static const int64_t r = [] {
         const char* e = std::getenv("STRATA_PF_PIPE_R");
         if (e != nullptr && e[0] != '\0') return (int64_t)std::atoll(e);
-        return (int64_t)62;
+        return (int64_t)600;
     }();
     return r;
 }
 static int64_t nc_pipe_floor() {   // smallest pipe chunk (the main engine's STRATA_PREFILL_PIPE_FLOOR); env STRATA_PF_PIPE_FLOOR
     static const int64_t f = [] {
         const char* e = std::getenv("STRATA_PF_PIPE_FLOOR");
-        const long long v = (e != nullptr && e[0] != '\0') ? std::atoll(e) : 512;
+        const long long v = (e != nullptr && e[0] != '\0') ? std::atoll(e) : 256;
         return (int64_t)std::max(64LL, v);
     }();
     return f;
@@ -3503,7 +3493,7 @@ static int nc_pipe_chunk(int64_t n, int cap, int stages) {
     const int64_t today = std::min<int64_t>(n, cap);
     const int64_t today_cost = cost(today);
     const int64_t k_min = (n + cap - 1) / cap;
-    const int64_t lo = nc_pipe_floor();   // 512 = the main engine's STRATA_PREFILL_PIPE_FLOOR default
+    const int64_t lo = nc_pipe_floor();   // 256 (the main engine's STRATA_PREFILL_PIPE_FLOOR default is 512)
     const int64_t k_max = std::max<int64_t>(k_min, std::min<int64_t>(64, (n + lo - 1) / lo));
     int64_t best = today, best_cost = today_cost;
     for (int64_t k = k_min; k <= k_max; ++k) {
