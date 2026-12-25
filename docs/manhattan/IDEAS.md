@@ -14,7 +14,6 @@ Status: **open** (not started) · **active** (a feature branch exists) · **done
 | I-007 | Take in upstream Strata releases after v0.2.41 | maintenance | upstream moves fast; fixes and new models | — | merge of an upstream tag (MAINTAINING.md §3) | open |
 | I-018 | Deterministic pick sum + verify-window tiles + graph-internal hits | decode speed | Removes the atomicAdd nondeterminism (known limit); verify T=3 costs ~1.7–2× a T=1 step (MEASURED) vs their 1.3–1.95× (CLAIMED) | +4–8 % TGS with MTP on, +0 without (INFERRED; effort M) | `nc_kernels.cu`, `nc_engine.cu` (decode-fast groups) | open |
 | I-019 | LUT-free MXFP4 decode (nib8_f32) + x-in-register expert kernels | decode speed | MEASURED (micro-bench, P100, 10 picks): Scream-P100's x-in-register shape was 0.53–0.66× (slower) than our v2 kernels; our same-bits variants were ×1.03–1.11 (W1 more rows per CTA, W2 x in registers 4 rows a warp); LUT-free decode not tested | ≈ +1–2 % TGS (INFERRED) | `nc_kernels.cu` | open |
-| I-021 | Conversation-lookup drafts with a measured cost gate; MTP-head trade study | decode speed | Their MTP head lost to prompt lookup (86 → 107 tok/s, CLAIMED); our MTP depth 2 ≈ depth 1 (MEASURED) | +2–10 % on edits, 0–2 % fresh (INFERRED; effort M) | `nc_engine.cu`, `spec/` drafter wiring | open |
 | I-022 | Launch-count reduction / fusion in the decode chain | decode speed | Fork per-launch cost model t = 4.1 µs + bytes/560 GB/s; ~20 small kernels per block (MEASURED); measure with nsys first | +1–3 % TGS (INFERRED; effort M) | `nc_kernels.cu`, `nc_engine.cu` | open |
 | I-023 | Register prefetch / chunk lookahead for MQA decode attention on Volta | decode speed | Fork PA_V70_PREFETCH: attention kernel 8–10 % faster at 2K–32K, whole model ~0 (CLAIMED) | +0–1 % TGS (INFERRED; effort S) | `nc_kernels.cu` (k_mqa_attn_mqa16) | open |
 | I-024 | Verify-window expert cap (ECAP) for nc MTP verify + cap/depth/min-p sweep (changes output; opt-in) | decode speed | Verify step ~1.7–2× a T=1 step (MEASURED); T=3 gives 30 picks → cap 16 = 47 % fewer expert rows; fork +16.2/+17.7 % at cap 16/20 on a 4-token window (CLAIMED) | +5–12 % TGS with MTP (INFERRED; effort S) | `nc_kernels.cu`, `nc_engine.cu` (group builders, after router top-k) | open |
@@ -32,7 +31,7 @@ add ~1 h per release + server gate + switch. Run only on the owner's word.
 
 | # | Experiment | Idea | TGS | PP | TTFT | Changes output? | Lead time | Confidence |
 |---|---|---|---|---|---|---|---|---|
-| 1 | Lookup drafts with a cost gate (lookup only while it wins, else MTP) | I-021 | 0 % fresh text; +10–40 % code edits / rewrites | 0 | 0 | no | 2–3 h | medium |
+| 1 | ~~Lookup drafts with a cost gate~~ done in v0.2.4 | I-021 | 0 % fresh text; +10–40 % code edits / rewrites | 0 | 0 | no | 2–3 h | medium |
 | 2 | Merge small decode kernels (~20 launches per block) | I-022 | +3–8 % | 0 | 0 | no | 6–10 h | medium |
 | 3 | CUDA graphs for the 8 DSA blocks | I-004 | +1–3 % | 0 | 0 | no | 3–4 h | high |
 | 4 | Expert cap in the MTP verify window | I-024 / I-035 | +5–10 % | 0 | 0 | yes (opt-in) | 3–4 h | medium |
@@ -74,6 +73,7 @@ If A + B + C all work (INFERRED): 703 tokens ~115–125 / ~520–580 / ~1.25–1
 
 | ID | Idea | Release | Result |
 |---|---|---|---|
+| I-021 | Copy (lookup) drafts behind a measured cost gate, on by default with MTP | v0.2.4 (E-023), 2026-12-25 | 1M live flags, temp 1.0, n=4: code rewrite 117.0 → **161.2 tok/s (+37.8 %)**, edit 77.1 → **100.7 (+30.6 %)**, essay 91.8 → 94.7 (+3.2 %, noise) |
 | I-043 | Image requests hand each text / image segment to the engine whole under `--prefill-pipe` (ours, hotfix) | v0.2.3 (E-022), 2026-12-25 | long image chats: text read 680–820 → ~2,770 tok/s; live profile-023 113k text 87.3 / 2,397.6 / 47.2 s (TGS / PP / TTFT) |
 | I-042 | Fast image encoding: GPU patch embed / merger / encoder blocks, weights read once, parallel per-card encode, encoded-image cache (ours, hotfix) | v0.2.1 (E-021), 2026-12-25 | operator screenshot: 1 new image TTFT 88 → 15.8 s; 4 new images > 300 → 22.7 s; repeated images 10.0 s; same encoder output |
 | I-020 | Column-major expert DOWN with relu² zero skip in decode / verify; MTP verify through the batched kernels | v0.2.0 (E-016), 2026-12-25 | decode MTP depth 2 temp 1.0 76.00 → **91.78 tok/s (+20.8 %)**, drafter off 70.19 → 73.17 (+4.2 %), n=4; 113k prefill −1.8 % |
