@@ -170,7 +170,11 @@ ratio `r` went 62 → 600 after the tiled kernels, +34 % PP at 28k with no code 
 1. Build from the tag (§5).
 2. **Server gate** — `tools/manhattan/rig/gate.sh <gate dir>`: the live engine on :8091 is benched first (short ×3,
    28k ×2, 113k ×1 with `bench/bench.py`), then the candidate profile on :18091: the same bench, text + picture
-   smoke, 4-chat parking test, log error count, VRAM; then the live engine back.
+   smoke, **big-picture test** (a real ~2000 × 1400 screenshot as `big1.png` in the gate dir: 1 image, 4 different
+   images, the same 4 again, via `tools/manhattan/rig/img_req.py`), 4-chat parking test, log error count, VRAM; then
+   the live engine back. Why the big-picture test: on 2026-12-25 a small-picture smoke passed while real 4-screenshot
+   turns took > 300 s (the upstream vision encoder ran on one CPU core; fixed in v0.2.1). Pass mark: 1 new image
+   TTFT < 20 s, 4 new images < 30 s, repeated images < 12 s on this rig.
 3. **New profile** = the live profile with ONLY `exe`, `log`, `_ticket`, `_note` changed plus any new flags —
    written by `tools/manhattan/rig/mkprof.py`, which prints and asserts the changed keys.
 4. **Switch** — `tools/manhattan/rig/switch.sh <old profile dir> <new profile dir> <build dir> <gate dir>`: idle
@@ -207,5 +211,6 @@ ratio `r` went 62 → 600 after the tiled kernels, +34 % PP at 28k with no code 
 | `tools/manhattan/rig/mkprof.py` | candidate profile = live profile + exe/log/notes/new flags only |
 | `tools/manhattan/rig/switch.sh` | switch the live profile with automatic rollback |
 | `tools/manhattan/rig/lookup_ab.sh` | MTP vs MTP + lookup drafts on a fresh and a code-rewrite prompt |
+| `tools/manhattan/rig/img_req.py` | one chat request with N images + a prompt; prints TTFT, total time and the answer start |
 
 Never commit private data: host names, IP addresses, gateway URLs, keys, e-mail addresses, chat content.

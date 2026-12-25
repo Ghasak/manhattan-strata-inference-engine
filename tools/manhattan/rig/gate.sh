@@ -30,6 +30,21 @@ echo "bench cand rc=$?"; tail -12 $G/cand.err
 echo "== D: smokes"
 python3 bench/load01_smoke.py text --base-url http://127.0.0.1:18091 --out $G/smoke_text.json > $G/smoke_text.out 2>&1; echo "text rc=$? $(tail -2 $G/smoke_text.out | tr '\n' ' ')"
 python3 bench/load01_smoke.py picture --base-url http://127.0.0.1:18091 --out $G/smoke_pic.json --png-out $G/smoke_pic.png > $G/smoke_pic.out 2>&1; echo "picture rc=$? $(tail -2 $G/smoke_pic.out | tr '\n' ' ')"
+echo "== D2: big pictures (a real 2000 x 1400 screenshot: 1 image, then 4 different crops, then the same 4 again)"
+if [ -f "$G/big1.png" ]; then
+  $PY - "$G" <<'PYX'
+import sys
+from PIL import Image
+g = sys.argv[1]; im = Image.open(g + "/big1.png").convert("RGB"); w, h = im.size
+for i, (a, b) in enumerate([(11, 7), (23, 13), (51, 29), (77, 41)]):
+    im.crop((a, b, w - b, h - a)).save(f"{g}/big_c{i}.png")
+PYX
+  for t in "1 $G/big1.png" "4 $G/big_c0.png,$G/big_c1.png,$G/big_c2.png,$G/big_c3.png" "4 $G/big_c0.png,$G/big_c1.png,$G/big_c2.png,$G/big_c3.png"; do
+    set -- $t; echo "big images=$1: $(timeout 600 $PY $(dirname "$0")/img_req.py 18091 $1 $2 300 2>&1 | head -1)"
+  done
+else
+  echo "skip: put a real screenshot at $G/big1.png"
+fi
 echo "== E: 4-chat parking"
 python3 bench/park4_test.py --base-url http://127.0.0.1:18091 --model claude-opus-4-8 --log $G/cand.log > $G/park4.txt 2>&1; echo "park4 rc=$?"; tail -8 $G/park4.txt
 echo "== F: candidate log checks"

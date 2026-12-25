@@ -5,11 +5,11 @@ set -u
 P19=${1:?old profile dir}; P20=${2:?new profile dir}; B18=${3:?build dir}; GATE=${4:?gate dir with bench/}
 ACT=/root/strata-router/active-nemochonk.json
 T=/models-sas/test-builds
-md5_19=$(md5sum $P19/strata.json | cut -d' ' -f1); echo "profile-019 md5 $md5_19"
+md5_19=$(md5sum $P19/strata.json | cut -d' ' -f1); echo "old profile md5 $md5_19"
 LOG19=$(python3 -c "import json;print(json.load(open('$P19/strata.json'))['log'])")
 for i in $(seq 1 40); do age=$(( $(date +%s) - $(stat -c %Y "$LOG19") )); [ "$age" -ge 120 ] && break; echo "live active ${age}s ago; waiting"; sleep 30; done
 [ -f "$P20/strata.json" ] || { echo "missing $P20/strata.json (write it with mkprof.py first)"; exit 2; }
-echo "profile-020 md5 $(md5sum $P20/strata.json | cut -d' ' -f1)"
+echo "new profile md5 $(md5sum $P20/strata.json | cut -d' ' -f1)"
 rollback() { echo "ROLLBACK: $1"; ln -sfn $P19/strata.json $ACT; systemctl restart strata-nemochonk;
   for i in $(seq 1 60); do c=$(curl -s -o /dev/null -w %{http_code} localhost:8091/health); [ "$c" = 200 ] && break; sleep 3; done; echo "rolled back health $c"; exit 1; }
 systemctl stop strata-nemochonk; sleep 3
@@ -28,5 +28,5 @@ python3 bench/load01_smoke.py text --base-url http://127.0.0.1:8091 --out $T/swi
 python3 bench/load01_smoke.py picture --base-url http://127.0.0.1:8091 --out $T/switch_pic.json --png-out $T/switch_pic.png > $T/switch_pic.out 2>&1; echo "picture rc=$? $(tail -1 $T/switch_pic.out)"
 curl -s localhost:8091/metrics | python3 -c "import json,sys; m=json.load(sys.stdin); print('metrics conversation_cache:', {k: m.get('conversation_cache',{}).get(k) for k in ('enabled','budget_mib','slots','evictions')})" 2>/dev/null || echo "metrics: not json"
 echo "dm-image $(systemctl is-active dm-image); P40s: $(nvidia-smi --query-gpu=index,memory.used --format=csv,noheader -i 6,7 | tr '\n' ' ')"
-echo "profile-019 md5 after: $(md5sum $P19/strata.json | cut -d' ' -f1) (before $md5_19)"
+echo "old profile md5 after: $(md5sum $P19/strata.json | cut -d' ' -f1) (before $md5_19)"
 echo "SWITCH DONE $(date +%T)"
