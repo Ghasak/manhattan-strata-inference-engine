@@ -11,10 +11,34 @@ format. The upstream base is recorded in every row.
 
 | Version | Date | Upstream base | Model(s) | Headline | Enhancements | Rig build / profile | Status |
 |---|---|---|---|---|---|---|---|
+| [v0.2.3](#v023) | 2026-12-25 | Strata v0.2.41 (`b931c306`) | NemoChonk-Nano-95B-A7B (Mistral 5 Nano) | Hotfix: image chats use the whole-segment pipelined prefill; context 1M | E-022 | build-021 / profile-022 | candidate |
 | [v0.2.1](#v021) | 2026-12-25 | Strata v0.2.41 (`b931c306`) | NemoChonk-Nano-95B-A7B (Mistral 5 Nano) | Hotfix: fast image encoding (GPU patch embed / merger / encoder blocks, parallel per-card encode, image cache) | E-021 | build-019 / profile-021 | candidate |
 | [v0.2.0](#v020) | 2026-12-25 | Strata v0.2.41 (`b931c306`) | NemoChonk-Nano-95B-A7B (Mistral 5 Nano) | Faster decode (W2 column layout, Q8_0 down projections) and long prompts (sampled top-k, sparse MQA, re-fitted pipe) | E-016 … E-020 | build-018 / profile-020 | candidate |
 | [v0.1.0](#v010) | 2026-12-25 | Strata v0.2.41 (`b931c306`) | NemoChonk-Nano-95B-A7B (Mistral 5 Nano) | Faster prompts (tiled expert + indexer kernels) and decode (draft-word list) | E-013 … E-015 | build-017 (built, not run live) | released |
 | [v0.0.1](#v001) | 2026-12-24 | Strata v0.2.41 (`b931c306`) | NemoChonk-Nano-95B-A7B (Mistral 5 Nano) | First release: 6-card P100 + V100 support for the nc engine | E-001 … E-012 | build-016 / profile-019 | **live** |
+
+---
+
+## v0.2.3
+
+*2026-12-25 · tag `manhattan-v0.2.3` · hotfix from `master` (`hotfix/v0.2.3`) · upstream base Strata v0.2.41 (`b931c306`).
+Note: tag `manhattan-v0.2.2` was created by mistake on the v0.2.1 merge commit (`ac2bd08e7`) before its PR merged;
+tags cannot be moved, so that number is skipped (no v0.2.2 release).*
+
+**Problem (MEASURED, live, 2026-12-25 17:40–17:53):** long chats with images (70–80k tokens, 8 images, all images
+from the cache) read the prompt at 680–820 tok/s, while text-only chats read at 2,000+ tok/s; decode 82–98 tok/s
+(normal). Cause (upstream serve code): an image request cut every text segment into `max_chunk` (4,096) pieces, each a
+separate short 6-stage pipeline fill + drain, instead of handing the whole segment to the pipelined prefill as the
+text-only path does.
+
+### Enhancements
+
+| ID | Change | Area | Files | Measured effect | Switch |
+|---|---|---|---|---|---|
+| E-022 | Image requests hand each text / image segment to the engine whole under `--prefill-pipe` (PP progress kept through the chunk callback) | images / PP | `nc_main.cpp` | see the gate below | — |
+
+Profile-022 = profile-021 with `--ctx 1048576` (1M context; the model's `max_position_embeddings`), parking unchanged
+(102,400 MiB / 20 slots / from 1,024 tokens).
 
 ---
 
