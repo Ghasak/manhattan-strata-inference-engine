@@ -21,6 +21,7 @@ Status: **open** (not started) · **active** (a feature branch exists) · **done
 | I-025 | FP16 HFMA2 dense Q8_0 prefill GEMM (k_hgc/k_hg3) + sassfix.py register-bank pass (changes output; opt-in) | prompt speed | P100 dense prefill is cuBLAS SGEMM f32: 35.4 ms vs 20.0 Hgemm vs 22.0 k_hgc (CLAIMED bench); k_hg3 12.0 TFLOPS at 125 W vs 9.3 f32 peak; sassfix +3–4 % (CLAIMED) | +10–25 % PP / TTFT (INFERRED; effort M) | `nc_kquant_kernels.cu`, build post-ptxas step (`sassfix.py`) | open |
 | I-026 | Q8_0 decode GEMV: split q/s layout (one 16-B load per lane), folded-scale fmaf, per-shape layout table, x in smem for verify windows (changes output; opt-in) | decode speed | MEASURED (micro-bench, P100, all dense shapes): M=1 ×1.00–1.12 with the same bits, M=3 (MTP verify) slower ×0.70–0.98; needs a load-time repack (same VRAM) | ≈ +2–3 % TGS if used for M=1 only (INFERRED) | `nc_kquant_kernels.cu`, `nc_engine.cu` (Q8_0 loader) | open |
 | I-027 | sm_70 tensor-core path for the DSA indexer scorer + MQA attention on V100 (FP16 hi/lo split) (changes output; opt-in) | decode speed | V100 stages only; decode verify of the 8 DSA layers could drop 10–30 % of attention time; P100 is the wall | +1–3 % TGS (INFERRED; effort L) | `nc_kernels.cu` (k_mqa_attn_tiled_tc, k_dsa_indexer_scores_tc) | open |
+| I-044 | Smaller picture-encoder working memory (attention scores in row chunks; batched head GEMMs) so several cards can encode at 1M context | images | at 1M only one card has room (`image_encode_devices()`), so 4 new pictures encode in series: ~40 s vs ~14 s at 262k (MEASURED 2026-12-25) | 4 new pictures at 1M ~40 → ~14 s (INFERRED) | `nc_mmproj.hpp`, `nc_engine.cu` | open — waits for the operator |
 
 ## Next round plan — Mistral 5 Nano on v0.2.0 (estimates, 2026-12-25)
 
@@ -73,6 +74,7 @@ If A + B + C all work (INFERRED): 703 tokens ~115–125 / ~520–580 / ~1.25–1
 
 | ID | Idea | Release | Result |
 |---|---|---|---|
+| I-043 | Image requests hand each text / image segment to the engine whole under `--prefill-pipe` (ours, hotfix) | v0.2.3 (E-022), 2026-12-25 | long image chats: text read 680–820 → ~2,770 tok/s; live profile-023 113k text 87.3 / 2,397.6 / 47.2 s (TGS / PP / TTFT) |
 | I-042 | Fast image encoding: GPU patch embed / merger / encoder blocks, weights read once, parallel per-card encode, encoded-image cache (ours, hotfix) | v0.2.1 (E-021), 2026-12-25 | operator screenshot: 1 new image TTFT 88 → 15.8 s; 4 new images > 300 → 22.7 s; repeated images 10.0 s; same encoder output |
 | I-020 | Column-major expert DOWN with relu² zero skip in decode / verify; MTP verify through the batched kernels | v0.2.0 (E-016), 2026-12-25 | decode MTP depth 2 temp 1.0 76.00 → **91.78 tok/s (+20.8 %)**, drafter off 70.19 → 73.17 (+4.2 %), n=4; 113k prefill −1.8 % |
 | I-038 | Q8_0 down projections (dense FFN, shared expert) via a column copy with relu² zero skip (new idea, ours) | v0.2.0 (E-017), 2026-12-25 | on/off: drafter off +1.6 %, MTP depth 2 +6.3 % (n=3, acceptance-noisy); P100 K 12,288 M 1 203 → 45 µs |
