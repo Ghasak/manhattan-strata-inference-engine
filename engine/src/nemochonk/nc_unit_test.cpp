@@ -524,6 +524,266 @@ static bool test_tile_grouped_gpu_vs_cpu_mxfp4() {
     return ok;
 }
 
+// I-020: W2 in column layout + relu^2 zero skip against the row-layout GPU kernels (already checked against the CPU): two
+// experts, relu^2 zeros as they come (~half here). (a) batched: 30 tasks of 3 tokens (MTP verify as tasks; 32 splits); (b) verify-like groups of
+// 1 / 2 / 3 / 8 tokens plus an empty slot (MT = 2 passes); (c) the tiled path (64 + 6 tokens, MODE 2 loader); (d) small
+// scratch -> the grouped call falls back to the MODE 2 tiles. Same weights and products; only the fp32 sum order differs.
+static bool test_w2t_column_layout_parity() {
+    std::mt19937 rng(16180);
+    const int L = 768, I = 4096, NE = 2;
+    const size_t q1 = (size_t)I * (L / 2), s1 = (size_t)I * (L / 32), q2 = (size_t)L * (I / 2), s2 = (size_t)L * (I / 32);
+    const size_t eb = q1 + s1 + q2 + s2;
+    std::vector<uint8_t> row(eb * NE), col;
+    for (int e = 0; e < NE; ++e) {
+        uint8_t* b = row.data() + (size_t)e * eb;
+        for (size_t i = 0; i < q1; ++i) b[i] = (uint8_t)(rng() & 0xFF);
+        for (size_t i = 0; i < s1; ++i) b[q1 + i] = (uint8_t)(122 + (rng() % 5));
+        for (size_t i = 0; i < q2; ++i) b[q1 + s1 + i] = (uint8_t)(rng() & 0xFF);
+        for (size_t i = 0; i < s2; ++i) b[q1 + s1 + q2 + i] = (uint8_t)(122 + (rng() % 5));
+    }
+    col = row;
+    for (int e = 0; e < NE; ++e) {
+        uint8_t* b = col.data() + (size_t)e * eb;
+        nc_mxfp4_w2_to_colmajor(b + q1 + s1, b + q1 + s1 + q2, L, I);
+    }
+    const int TMAX = 70;
+    std::normal_distribution<float> nd(-0.06f, 0.25f);
+    std::vector<__nv_bfloat16> lat((size_t)TMAX * L);
+    for (auto& v : lat) v = __float2bfloat16(nd(rng));
+    uint8_t *drow, *dcol; __nv_bfloat16 *dlat, *dinter; float *dacc, *dpart, *dwts; int32_t* dtok;
+    GpuExpertGroup* dgrp; const uint8_t** dptr;
+    cudaMalloc(&drow, row.size()); cudaMalloc(&dcol, col.size());
+    cudaMalloc(&dlat, lat.size() * 2); cudaMalloc(&dinter, (size_t)TMAX * I * 2);
+    cudaMalloc(&dacc, (size_t)TMAX * L * 4); cudaMalloc(&dpart, (size_t)NC_W2T_PART_ROWS * L * 4);
+    cudaMalloc(&dwts, TMAX * 4); cudaMalloc(&dtok, TMAX * 4); cudaMalloc(&dgrp, 16 * sizeof(GpuExpertGroup));
+    cudaMalloc(&dptr, 4 * TMAX * sizeof(void*));   // >= 120 pointers
+    cudaMemcpy(drow, row.data(), row.size(), cudaMemcpyHostToDevice);
+    cudaMemcpy(dcol, col.data(), col.size(), cudaMemcpyHostToDevice);
+    cudaMemcpy(dlat, lat.data(), lat.size() * 2, cudaMemcpyHostToDevice);
+    std::vector<float> wts(TMAX);
+    for (int t = 0; t < TMAX; ++t) wts[t] = 0.2f + 0.011f * (float)t;
+    cudaMemcpy(dwts, wts.data(), TMAX * 4, cudaMemcpyHostToDevice);
+    auto cmp = [&](const char* name, const std::vector<float>& a, const std::vector<float>& b) {
+        double dot = 0, na = 0, nb = 0, md = 0, mr = 0;
+        for (size_t i = 0; i < a.size(); ++i) {
+            dot += (double)a[i] * b[i]; na += (double)a[i] * a[i]; nb += (double)b[i] * b[i];
+            md = std::max(md, (double)std::abs(a[i] - b[i])); mr = std::max(mr, (double)std::abs(a[i]));
+        }
+        const double c = dot / (std::sqrt(na * nb) + 1e-12);
+        const bool ok = c > 0.9999999 && md <= 1e-4 * mr && mr > 0;
+        std::printf("[%s] W2 column layout (I-020) %s: cos=%.8f max_abs=%.3g (max |ref| %.4g)\n", ok ? "PASS" : "FAIL", name, c, md, mr);
+        return ok;
+    };
+    auto run = [&](int T, bool w2t, const std::function<void(const uint8_t*)>& launch) {
+        cudaMemset(dacc, 0, (size_t)TMAX * L * 4);
+        launch(w2t ? dcol : drow);
+        std::vector<float> out((size_t)T * L);
+        cudaMemcpy(out.data(), dacc, out.size() * 4, cudaMemcpyDeviceToHost);
+        return out;
+    };
+    bool ok = true;
+    // (a) batched: 30 tasks of tokens 0, 1, 2 (MTP verify T = 3 as one task per pick), experts 0,1,0,1,...
+    {
+        std::vector<int32_t> tok(30);
+        for (int t = 0; t < 30; ++t) tok[t] = t / 10;
+        cudaMemcpy(dtok, tok.data(), 120, cudaMemcpyHostToDevice);
+        auto launch = [&](const uint8_t* base) {
+            std::vector<const uint8_t*> p(120);
+            for (int t = 0; t < 30; ++t) {
+                const uint8_t* b = base + (size_t)(t & 1) * eb;
+                p[t] = b; p[30 + t] = b + q1; p[60 + t] = b + q1 + s1; p[90 + t] = b + q1 + s1 + q2;
+            }
+            cudaMemcpy(dptr, p.data(), 120 * sizeof(void*), cudaMemcpyHostToDevice);
+            const bool w = base == dcol;
+            nc_mxfp4_experts_gpu_batched(dlat, dptr, dptr + 30, dptr + 60, dptr + 90, dtok, dwts, dinter, dacc,
+                                         30, L, I, 16.0f, 0, w, dpart, NC_W2T_PART_ROWS);
+        };
+        auto a = run(3, false, launch), b = run(3, true, launch);
+        std::vector<uint16_t> h((size_t)30 * I);
+        cudaMemcpy(h.data(), dinter, h.size() * 2, cudaMemcpyDeviceToHost);
+        size_t z = 0; for (auto v : h) z += (v & 0x7FFF) == 0;
+        std::printf("       W1 relu^2 zeros in the test: %.1f %%\n", 100.0 * (double)z / (double)h.size());
+        ok &= cmp("batched 30 tasks / 3 tokens", a, b);
+    }
+    // (b) groups 1 / 2 / 3 / 8 tokens + an empty slot, T = 6 tokens, 14 slots
+    {
+        const int T = 6;
+        std::vector<int32_t> tok = {0, 1, 2, 3, 4, 5, 0, 1, 2, 3, 4, 5, 0, 1};
+        cudaMemcpy(dtok, tok.data(), tok.size() * 4, cudaMemcpyHostToDevice);
+        auto launch = [&](const uint8_t* base) {
+            auto G = [&](int e, int off, int cnt) {
+                const uint8_t* b = base + (size_t)e * eb;
+                return GpuExpertGroup{b, b + q1, b + q1 + s1, b + q1 + s1 + q2, off, cnt};
+            };
+            const GpuExpertGroup hg[5] = {G(0, 0, 1), G(1, 1, 2), G(0, 3, 3), G(1, 6, 8), G(0, 0, 0)};
+            cudaMemcpy(dgrp, hg, sizeof(hg), cudaMemcpyHostToDevice);
+            const bool w = base == dcol;
+            nc_mxfp4_experts_gpu_grouped(dlat, dgrp, 5, dtok, dwts, dinter, dacc, L, I, 16.0f, 0, false, false,
+                                         w, dpart, NC_W2T_PART_ROWS, 14);
+        };
+        auto a = run(T, false, launch), b = run(T, true, launch);
+        ok &= cmp("groups 1/2/3/8 + empty", a, b);
+        // (d) the same with a scratch too small for nsplit 4 -> MODE 2 tile fallback
+        auto launch_small = [&](const uint8_t* base) {
+            const uint8_t* b0 = base; const uint8_t* b1 = base + eb;
+            const GpuExpertGroup hg[5] = {{b0, b0 + q1, b0 + q1 + s1, b0 + q1 + s1 + q2, 0, 1},
+                                          {b1, b1 + q1, b1 + q1 + s1, b1 + q1 + s1 + q2, 1, 2},
+                                          {b0, b0 + q1, b0 + q1 + s1, b0 + q1 + s1 + q2, 3, 3},
+                                          {b1, b1 + q1, b1 + q1 + s1, b1 + q1 + s1 + q2, 6, 8},
+                                          {b0, b0 + q1, b0 + q1 + s1, b0 + q1 + s1 + q2, 0, 0}};
+            cudaMemcpy(dgrp, hg, sizeof(hg), cudaMemcpyHostToDevice);
+            nc_mxfp4_experts_gpu_grouped(dlat, dgrp, 5, dtok, dwts, dinter, dacc, L, I, 16.0f, 0, false, false,
+                                         true, dpart, 40, 14);
+        };
+        auto c = run(T, true, launch_small);
+        ok &= cmp("tile fallback (small scratch)", a, c);
+    }
+    // (c) tiled prefill: 70 tokens of expert 1 as 64 + 6
+    {
+        const int T = 70;
+        std::vector<int32_t> tok(T);
+        for (int t = 0; t < T; ++t) tok[t] = (t * 37) % T;
+        cudaMemcpy(dtok, tok.data(), T * 4, cudaMemcpyHostToDevice);
+        auto launch = [&](const uint8_t* base) {
+            const uint8_t* b = base + eb;
+            const GpuExpertGroup hg[2] = {{b, b + q1, b + q1 + s1, b + q1 + s1 + q2, 0, 64},
+                                          {b, b + q1, b + q1 + s1, b + q1 + s1 + q2, 64, T - 64}};
+            cudaMemcpy(dgrp, hg, sizeof(hg), cudaMemcpyHostToDevice);
+            const bool w = base == dcol;
+            nc_mxfp4_experts_gpu_grouped(dlat, dgrp, 2, dtok, dwts, dinter, dacc, L, I, 16.0f, 0, false, true,
+                                         w, dpart, NC_W2T_PART_ROWS, T);
+        };
+        auto a = run(T, false, launch), b = run(T, true, launch);
+        ok &= cmp("tiles 64 + 6 (MODE 2)", a, b);
+    }
+    const cudaError_t err = cudaDeviceSynchronize();
+    if (err != cudaSuccess) { std::printf("[FAIL] W2 column layout: CUDA error %s\n", cudaGetErrorString(err)); ok = false; }
+    cudaFree(drow); cudaFree(dcol); cudaFree(dlat); cudaFree(dinter); cudaFree(dacc); cudaFree(dpart);
+    cudaFree(dwts); cudaFree(dtok); cudaFree(dgrp); cudaFree(dptr);
+    return ok;
+}
+
+// NC_UT_W2T_BENCH=1: time the decode expert step (W1 + W2) row layout vs column layout (I-020): 32 experts in VRAM (more
+// than L2), batched 10 tasks (T = 1) and grouped 30 single-token groups (MTP verify T = 3); W1 signs biased so ~86 % of the
+// relu^2 outputs are 0 (the decode sparsity of this model). Prints us per call; not part of the pass/fail list.
+static void bench_w2t_decode() {
+    std::mt19937 rng(777);
+    const int L = 768, I = 4096, NE = 32;
+    const size_t q1 = (size_t)I * (L / 2), s1 = (size_t)I * (L / 32), q2 = (size_t)L * (I / 2), s2 = (size_t)L * (I / 32);
+    const size_t eb = q1 + s1 + q2 + s2;
+    const double p_neg = std::getenv("NC_UT_W2T_PNEG") ? std::atof(std::getenv("NC_UT_W2T_PNEG")) : 0.53;
+    std::vector<uint8_t> row(eb * NE);
+    std::uniform_real_distribution<double> u01(0.0, 1.0);
+    for (int e = 0; e < NE; ++e) {
+        uint8_t* b = row.data() + (size_t)e * eb;
+        for (size_t i = 0; i < q1; ++i) {
+            uint8_t lo = (uint8_t)(rng() & 7), hi = (uint8_t)(rng() & 7);
+            if (u01(rng) < p_neg) lo |= 8;
+            if (u01(rng) < p_neg) hi |= 8;
+            b[i] = (uint8_t)(lo | (hi << 4));
+        }
+        for (size_t i = 0; i < s1; ++i) b[q1 + i] = (uint8_t)(122 + (rng() % 3));
+        for (size_t i = 0; i < q2; ++i) b[q1 + s1 + i] = (uint8_t)(rng() & 0xFF);
+        for (size_t i = 0; i < s2; ++i) b[q1 + s1 + q2 + i] = (uint8_t)(122 + (rng() % 3));
+    }
+    std::vector<uint8_t> col = row;
+    for (int e = 0; e < NE; ++e) {
+        uint8_t* b = col.data() + (size_t)e * eb;
+        nc_mxfp4_w2_to_colmajor(b + q1 + s1, b + q1 + s1 + q2, L, I);
+    }
+    std::normal_distribution<float> nd(0.0f, 0.25f);
+    std::vector<__nv_bfloat16> lat(3 * L);
+    for (auto& v : lat) v = __float2bfloat16(std::fabs(nd(rng)));
+    uint8_t *drow, *dcol; __nv_bfloat16 *dlat, *dinter; float *dacc, *dpart, *dwts; int32_t* dtok;
+    GpuExpertGroup* dgrp; const uint8_t** dptr;
+    cudaMalloc(&drow, row.size()); cudaMalloc(&dcol, col.size());
+    cudaMalloc(&dlat, lat.size() * 2); cudaMalloc(&dinter, (size_t)30 * I * 2);
+    cudaMalloc(&dacc, (size_t)3 * L * 4); cudaMalloc(&dpart, (size_t)NC_W2T_PART_ROWS * L * 4);
+    cudaMalloc(&dwts, 30 * 4); cudaMalloc(&dtok, 30 * 4); cudaMalloc(&dgrp, 30 * sizeof(GpuExpertGroup));
+    cudaMalloc(&dptr, 4 * 30 * sizeof(void*));
+    cudaMemcpy(drow, row.data(), row.size(), cudaMemcpyHostToDevice);
+    cudaMemcpy(dcol, col.data(), col.size(), cudaMemcpyHostToDevice);
+    cudaMemcpy(dlat, lat.data(), lat.size() * 2, cudaMemcpyHostToDevice);
+    std::vector<float> wts(30, 0.1f);
+    std::vector<int32_t> tok(30);
+    for (int t = 0; t < 30; ++t) tok[t] = t / 10;
+    cudaMemcpy(dwts, wts.data(), 120, cudaMemcpyHostToDevice);
+    cudaMemcpy(dtok, tok.data(), 120, cudaMemcpyHostToDevice);
+    cudaEvent_t e0, e1; cudaEventCreate(&e0); cudaEventCreate(&e1);
+    const int iters = 200;
+    for (int mode = 0; mode < 3; ++mode) {          // 0 = batched 10 tasks, 1 = grouped 30 x 1 token, 2 = batched 30 tasks
+        const int n = mode == 0 ? 10 : 30;
+        for (int w = 0; w < 2; ++w) {
+            const uint8_t* base = w ? dcol : drow;
+            std::vector<const uint8_t*> pp(4 * 30);
+            std::vector<GpuExpertGroup> hg(30);
+            for (int t = 0; t < n; ++t) {
+                const uint8_t* b = base + (size_t)((t * 7) % NE) * eb;
+                pp[t] = b; pp[30 + t] = b + q1; pp[60 + t] = b + q1 + s1; pp[90 + t] = b + q1 + s1 + q2;
+                hg[t] = GpuExpertGroup{b, b + q1, b + q1 + s1, b + q1 + s1 + q2, t, 1};
+            }
+            cudaMemcpy(dptr, pp.data(), pp.size() * sizeof(void*), cudaMemcpyHostToDevice);
+            cudaMemcpy(dgrp, hg.data(), hg.size() * sizeof(GpuExpertGroup), cudaMemcpyHostToDevice);
+            auto call = [&]() {
+                if (mode != 1)
+                    nc_mxfp4_experts_gpu_batched(dlat, dptr, dptr + 30, dptr + 60, dptr + 90, dtok, dwts, dinter, dacc,
+                                                 n, L, I, 16.0f, 0, w != 0, dpart, NC_W2T_PART_ROWS);
+                else
+                    nc_mxfp4_experts_gpu_grouped(dlat, dgrp, n, dtok, dwts, dinter, dacc, L, I, 16.0f, 0, false, false,
+                                                 w != 0, dpart, NC_W2T_PART_ROWS, n);
+            };
+            for (int i = 0; i < 20; ++i) call();
+            cudaEventRecord(e0);
+            for (int i = 0; i < iters; ++i) call();
+            cudaEventRecord(e1);
+            cudaEventSynchronize(e1);
+            float ms = 0; cudaEventElapsedTime(&ms, e0, e1);
+            std::vector<uint16_t> h((size_t)n * I);
+            cudaMemcpy(h.data(), dinter, h.size() * 2, cudaMemcpyDeviceToHost);
+            size_t z = 0; for (auto v : h) z += (v & 0x7FFF) == 0;
+            std::printf("[BENCH] decode experts %s %2d %s: %8.1f us/call (relu^2 zeros %.1f %%)\n",
+                        mode != 1 ? "batched" : "grouped", n, w ? "column (I-020)" : "row           ",
+                        1000.0 * ms / iters, 100.0 * (double)z / (double)h.size());
+        }
+    }
+    // prefill tiles: 64 groups x 64 tokens (4,096 slots) over the 32 experts, W1 + W2 tiles, row vs column (MODE 2)
+    {
+        const int G = 64, TT = G * 64;
+        __nv_bfloat16 *plat, *pinter; float* pacc; int32_t* ptok; float* pw; GpuExpertGroup* pg;
+        cudaMalloc(&plat, (size_t)TT * L * 2); cudaMalloc(&pinter, (size_t)TT * I * 2); cudaMalloc(&pacc, (size_t)TT * L * 4);
+        cudaMalloc(&ptok, TT * 4); cudaMalloc(&pw, TT * 4); cudaMalloc(&pg, G * sizeof(GpuExpertGroup));
+        std::vector<__nv_bfloat16> hl((size_t)TT * L);
+        for (auto& v : hl) v = __float2bfloat16(nd(rng));
+        cudaMemcpy(plat, hl.data(), hl.size() * 2, cudaMemcpyHostToDevice);
+        std::vector<int32_t> ht(TT); std::vector<float> hw(TT, 0.1f);
+        for (int t = 0; t < TT; ++t) ht[t] = (t * 7) % TT;
+        cudaMemcpy(ptok, ht.data(), TT * 4, cudaMemcpyHostToDevice);
+        cudaMemcpy(pw, hw.data(), TT * 4, cudaMemcpyHostToDevice);
+        for (int w = 0; w < 2; ++w) {
+            const uint8_t* base = w ? dcol : drow;
+            std::vector<GpuExpertGroup> hg(G);
+            for (int gi = 0; gi < G; ++gi) {
+                const uint8_t* b = base + (size_t)(gi % NE) * eb;
+                hg[gi] = GpuExpertGroup{b, b + q1, b + q1 + s1, b + q1 + s1 + q2, gi * 64, 64};
+            }
+            cudaMemcpy(pg, hg.data(), G * sizeof(GpuExpertGroup), cudaMemcpyHostToDevice);
+            auto call = [&]() {
+                nc_mxfp4_experts_gpu_grouped(plat, pg, G, ptok, pw, pinter, pacc, L, I, 16.0f, 0, false, true,
+                                             w != 0, dpart, NC_W2T_PART_ROWS, TT);
+            };
+            for (int i = 0; i < 3; ++i) call();
+            cudaEventRecord(e0);
+            for (int i = 0; i < 20; ++i) call();
+            cudaEventRecord(e1); cudaEventSynchronize(e1);
+            float ms = 0; cudaEventElapsedTime(&ms, e0, e1);
+            std::printf("[BENCH] prefill tiles 64 x 64 tokens %s: %8.1f us/call\n", w ? "column (MODE 2)" : "row (MODE 1)   ", 1000.0 * ms / 20);
+        }
+        cudaFree(plat); cudaFree(pinter); cudaFree(pacc); cudaFree(ptok); cudaFree(pw); cudaFree(pg);
+    }
+    cudaFree(drow); cudaFree(dcol); cudaFree(dlat); cudaFree(dinter); cudaFree(dacc); cudaFree(dpart);
+    cudaFree(dwts); cudaFree(dtok); cudaFree(dgrp); cudaFree(dptr);
+}
+
 static bool test_sk_gpu_vs_cpu_parity() {
     // Verify native CUDA fwht64 + Q8_1_G64 + STRATA_DP4A S4_K/S3_K/S2_K against Strata CPU sk_codecs.cpp!
     std::mt19937 rng(7777);
@@ -717,6 +977,87 @@ static void fill_valid_kquant(NcQuantType qt, uint8_t* dst, int rows, int K, std
             }
         }
     }
+}
+
+// I-038: Q8_0 down projection through the column copy (zero skip) vs a CPU double reference, for the shared-expert and the
+// dense-FFN shapes (N 3072, K 4096 / 12288), M = 1..4, inputs like a relu^2 output (~80 % exact zeros, one column zero for
+// one token only). NC_UT_Q8T_BENCH=1 also times the column copy against the row kernels (us per call).
+static bool test_q8t_down_parity() {
+    std::mt19937 rng(9001);
+    bool ok = true;
+    const bool bench = std::getenv("NC_UT_Q8T_BENCH") != nullptr;
+    for (int K : {4096, 12288}) {
+        const int N = 3072, nb = K / 32;
+        std::vector<uint8_t> w((size_t)N * nb * 34);
+        std::vector<float> wf((size_t)N * K);
+        for (int n = 0; n < N; ++n)
+            for (int b = 0; b < nb; ++b) {
+                uint8_t* blk = w.data() + ((size_t)n * nb + b) * 34;
+                const float dscale = 0.0005f + 0.0001f * (float)(rng() % 64);
+                const uint16_t h = ut_f32_to_f16(dscale);
+                blk[0] = (uint8_t)(h & 0xFF); blk[1] = (uint8_t)(h >> 8);
+                __half hh; std::memcpy(&hh, &h, 2);
+                const float dq = __half2float(hh);
+                for (int c = 0; c < 32; ++c) {
+                    const int8_t qv = (int8_t)((int)(rng() % 255) - 127);
+                    blk[2 + c] = (uint8_t)qv;
+                    wf[(size_t)n * K + b * 32 + c] = dq * (float)qv;
+                }
+            }
+        uint8_t *dw, *dcol; float* dpart; __nv_bfloat16 *dx, *dc;
+        cudaMalloc(&dw, w.size()); cudaMalloc(&dcol, nc_q8t_bytes(N, K)); cudaMalloc(&dpart, nc_q8t_part_floats() * 4);
+        cudaMalloc(&dx, (size_t)4 * K * 2); cudaMalloc(&dc, (size_t)4 * N * 2);
+        cudaMemcpy(dw, w.data(), w.size(), cudaMemcpyHostToDevice);
+        NcLinearWeight W{}; W.qtype = NcQuantType::Q8_0; W.raw = dw; W.N = N; W.K = K;
+        const bool shape = nc_q8t_shape_ok(W);
+        nc_q8t_build(W, dcol, 0);
+        NcLinearWeight Wt = W; Wt.q8t = dcol; Wt.q8t_part = dpart;
+        for (int M = 1; M <= 4; ++M) {
+            std::vector<__nv_bfloat16> x((size_t)M * K);
+            std::vector<float> xf((size_t)M * K);
+            std::uniform_real_distribution<float> u(0.0f, 1.0f);
+            for (int i = 0; i < M * K; ++i) {
+                const float v = u(rng) < 0.8f ? 0.0f : u(rng) * 3.0f;
+                x[i] = __float2bfloat16(v); xf[i] = __bfloat162float(x[i]);
+            }
+            cudaMemcpy(dx, x.data(), x.size() * 2, cudaMemcpyHostToDevice);
+            nc_linear(nullptr, dx, Wt, dc, M, nullptr, 0, nullptr, nullptr, 0);
+            const cudaError_t err = cudaDeviceSynchronize();
+            std::vector<__nv_bfloat16> c((size_t)M * N);
+            cudaMemcpy(c.data(), dc, c.size() * 2, cudaMemcpyDeviceToHost);
+            double md = 0, mr = 0, dot = 0, na = 0, nbb = 0;
+            for (int m = 0; m < M; ++m)
+                for (int n = 0; n < N; ++n) {
+                    double ref = 0;
+                    for (int k = 0; k < K; ++k) ref += (double)wf[(size_t)n * K + k] * xf[(size_t)m * K + k];
+                    const double g = __bfloat162float(c[(size_t)m * N + n]);
+                    md = std::max(md, std::abs(g - ref)); mr = std::max(mr, std::abs(ref));
+                    dot += g * ref; na += g * g; nbb += ref * ref;
+                }
+            const double cs = dot / (std::sqrt(na * nbb) + 1e-30);
+            const bool good = shape && err == cudaSuccess && cs > 0.99999 && md <= 8e-3 * mr;   // bf16 output rounding
+            std::printf("[%s] Q8_0 column copy down (I-038) K=%d M=%d: cos=%.7f max_abs=%.4g (max |ref| %.4g)\n",
+                        good ? "PASS" : "FAIL", K, M, cs, md, mr);
+            ok &= good;
+            if (bench && (M == 1 || M == 3)) {
+                cudaEvent_t e0, e1; cudaEventCreate(&e0); cudaEventCreate(&e1);
+                for (int pass = 0; pass < 2; ++pass) {
+                    const NcLinearWeight& Wb = pass ? Wt : W;
+                    uint8_t* act = nullptr; cudaMalloc(&act, (size_t)4 * K * 2);
+                    for (int i = 0; i < 10; ++i) nc_linear(nullptr, dx, Wb, dc, M, nullptr, 0, nullptr, act, 0);
+                    cudaEventRecord(e0);
+                    for (int i = 0; i < 200; ++i) nc_linear(nullptr, dx, Wb, dc, M, nullptr, 0, nullptr, act, 0);
+                    cudaEventRecord(e1); cudaEventSynchronize(e1);
+                    float ms = 0; cudaEventElapsedTime(&ms, e0, e1);
+                    std::printf("[BENCH] Q8_0 down K=%d M=%d %s: %7.1f us/call\n", K, M, pass ? "column (I-038)" : "row           ",
+                                1000.0 * ms / 200);
+                    cudaFree(act);
+                }
+            }
+        }
+        cudaFree(dw); cudaFree(dcol); cudaFree(dpart); cudaFree(dx); cudaFree(dc);
+    }
+    return ok;
 }
 
 static bool test_kquant_cuda_and_cpu_parity() {
@@ -2073,6 +2414,64 @@ static bool test_dsa_indexer_tile_parity() {
     return pass;
 }
 
+// I-001 part 2: the sampled-threshold top-k against the old one-block radix on the same score matrix. Cases: random
+// distinct scores at 20k and 120k context (sets must be equal), scores rising with position (recent keys win), coarse scores
+// with many exact ties (the chosen values must be equal), all scores equal (forces the full-radix fallback), short rows.
+static bool test_dsa_topk_sampled_parity() {
+    std::mt19937 rng(4242);
+    const int topk = 2048, T = 5;
+    bool ok = true;
+    auto run_case = [&](const char* name, int pos_start, int kind) {
+        const int stride = pos_start + T;
+        std::vector<float> sc((size_t)T * stride, 0.0f);
+        std::normal_distribution<float> nd(0.0f, 1.0f);
+        for (int t = 0; t < T; ++t)
+            for (int j = 0; j < pos_start + t + 1; ++j) {
+                float v = nd(rng);
+                if (kind == 1) v = 0.0001f * (float)j + 0.5f * v;   // recent keys score higher
+                if (kind == 2) v = std::round(v * 4.0f) / 4.0f;      // many exact ties
+                if (kind == 3) v = 1.0f;                            // all equal
+                sc[(size_t)t * stride + j] = v;
+            }
+        float* ds; int32_t *da, *db;
+        cudaMalloc(&ds, sc.size() * 4); cudaMalloc(&da, (size_t)T * topk * 4); cudaMalloc(&db, (size_t)T * topk * 4);
+        cudaMemcpy(ds, sc.data(), sc.size() * 4, cudaMemcpyHostToDevice);
+        nc_dsa_topk_from_scores(ds, stride, da, pos_start, T, topk, false, 0);
+        nc_dsa_topk_from_scores(ds, stride, db, pos_start, T, topk, true, 0);
+        const cudaError_t err = cudaDeviceSynchronize();
+        std::vector<int32_t> a((size_t)T * topk), b((size_t)T * topk);
+        cudaMemcpy(a.data(), da, a.size() * 4, cudaMemcpyDeviceToHost);
+        cudaMemcpy(b.data(), db, b.size() * 4, cudaMemcpyDeviceToHost);
+        bool same = err == cudaSuccess;
+        for (int t = 0; t < T && same; ++t) {
+            std::vector<int32_t> ra(a.begin() + (size_t)t * topk, a.begin() + (size_t)(t + 1) * topk);
+            std::vector<int32_t> rb(b.begin() + (size_t)t * topk, b.begin() + (size_t)(t + 1) * topk);
+            std::sort(ra.begin(), ra.end()); std::sort(rb.begin(), rb.end());
+            if (kind >= 2) {   // ties: compare the chosen values, and that the indices are valid and distinct
+                std::vector<float> va, vb;
+                for (int i = 0; i < topk; ++i) {
+                    if (ra[i] >= 0) va.push_back(sc[(size_t)t * stride + ra[i]]);
+                    if (rb[i] >= 0) vb.push_back(sc[(size_t)t * stride + rb[i]]);
+                }
+                std::sort(va.begin(), va.end()); std::sort(vb.begin(), vb.end());
+                same = va == vb && std::adjacent_find(rb.begin(), rb.end()) == rb.end();
+            } else {
+                same = ra == rb;
+            }
+        }
+        std::printf("[%s] DSA top-k sampled vs radix (I-001 part 2) %s, ctx %d\n", same ? "PASS" : "FAIL", name, pos_start);
+        cudaFree(ds); cudaFree(da); cudaFree(db);
+        ok &= same;
+    };
+    run_case("random", 20000, 0);
+    run_case("random", 120000, 0);
+    run_case("rising with position", 60000, 1);
+    run_case("many ties", 40000, 2);
+    run_case("all equal (fallback)", 10000, 3);
+    run_case("short rows", 1000, 0);
+    return ok;
+}
+
 // I-016: the 16-keys-a-tile sparse prefill attention vs the old one-key kernel: T = 40 tokens, 16 heads x 256, 30,000 KV
 // rows, top-k 2048 index lists with some -1 (masked) entries and one row fully masked; NC_UT_MQA_BENCH=1 also times both.
 static bool test_mqa_lpk_parity() {
@@ -3200,6 +3599,7 @@ static bool test_decode_serve_path() {
 }
 
 int main() {
+    if (std::getenv("NC_UT_W2T_BENCH")) { bench_w2t_decode(); return 0; }
     std::setvbuf(stdout, nullptr, _IONBF, 0);
     bool ok = true;
     ok &= test_auto_cpu_threads();
@@ -3207,6 +3607,8 @@ int main() {
     ok &= test_mxfp4_cpu_gpu_parity();
     ok &= test_grouped_gpu_vs_cpu_mxfp4();
     ok &= test_tile_grouped_gpu_vs_cpu_mxfp4();
+    ok &= test_w2t_column_layout_parity();
+    ok &= test_q8t_down_parity();
     ok &= test_gdp_recurrence_parity();
     ok &= test_gdp_warp_fast_paths();
     ok &= test_gdp_wy_prefill_parity();
@@ -3232,6 +3634,7 @@ int main() {
     ok &= test_mmproj_gguf();
     ok &= test_dsa_indexer_tc_parity();
     ok &= test_dsa_indexer_tile_parity();
+    ok &= test_dsa_topk_sampled_parity();
     ok &= test_mqa_lpk_parity();
     ok &= test_dense_bf16_prefill_cache();
     ok &= test_dsa_kv_quant_parity();

@@ -1649,6 +1649,150 @@ __global__ void __launch_bounds__(WPB * 32) k_q8p_mn_ring(const uint8_t* __restr
     }
 }
 
+// ============================================================================
+// 3c. I-038: Q8_0 down projections in column layout with relu^2 zero skip (decode / verify, sm < 80; lead patch 2026-12-25)
+//     The dense FFN (K = 12,288) and shared-expert (K = 4,096) down projections take a relu^2 output, mostly exact zeros. A
+//     column copy of W (q[k][n] int8, d[k/32][n] fp16; same bytes) lets each warp read only the columns k whose input is
+//     not 0 for any of the M tokens. Products are exact (float(q) * d is exact in fp32, times the bf16 input); only the
+//     fp32 summation order differs from the row kernels. Grid (K / 128 / JPW, N / 512), 4 warps; warp w takes column blocks
+//     4 * (split * JPW + jj) + w; lane l owns rows row0 + 4 l + 128 i + c (i, c < 4). Partials -> part[split][m][n];
+//     k_q8t_reduce adds the splits in a fixed order and writes C.
+// ============================================================================
+constexpr int Q8T_ROWS = 512, Q8T_NSPLIT = 32, Q8T_NMAX = 4096, Q8T_MMAX = 4;
+
+__global__ void k_q8_0_to_colmajor(const uint8_t* __restrict__ W, uint8_t* __restrict__ q, __half* __restrict__ d,
+                                   int N, int K) {
+    const int nb = K >> 5;
+    const int64_t i = (int64_t)blockIdx.x * blockDim.x + threadIdx.x;   // n fastest -> coalesced writes
+    if (i >= (int64_t)N * nb) return;
+    const int kb = (int)(i / N), n = (int)(i % N);
+    const uint8_t* src = W + ((size_t)n * nb + kb) * 34;
+    d[(size_t)kb * N + n] = __ushort_as_half((uint16_t)(src[0] | (src[1] << 8)));
+    #pragma unroll 4
+    for (int c = 0; c < 32; ++c) q[(size_t)(kb * 32 + c) * N + n] = src[2 + c];
+}
+
+template <int MT>
+__global__ void __launch_bounds__(128) k_q8t_skip(const uint8_t* __restrict__ q, const __half* __restrict__ d,
+                                                  const __nv_bfloat16* __restrict__ X, float* __restrict__ part,
+                                                  int M, int N, int K, int JPW) {
+    __shared__ __align__(16) float red[4][Q8T_ROWS];
+    const int wid = threadIdx.x >> 5, lane = threadIdx.x & 31;
+    const int split = blockIdx.x, row0 = blockIdx.y * Q8T_ROWS;
+    float acc[MT][16];
+    #pragma unroll
+    for (int m = 0; m < MT; ++m)
+        #pragma unroll
+        for (int r = 0; r < 16; ++r) acc[m][r] = 0.0f;
+    for (int jj = 0; jj < JPW; ++jj) {
+        const int jb = 4 * (split * JPW + jj) + wid;
+        const int j = (jb << 5) + lane;
+        float xv[MT];
+        bool nz = false;
+        #pragma unroll
+        for (int m = 0; m < MT; ++m) {
+            xv[m] = 0.0f;
+            if (m < M) {
+                const uint16_t raw = __ldg(reinterpret_cast<const uint16_t*>(X) + (size_t)m * (size_t)K + (size_t)j);
+                xv[m] = __uint_as_float((uint32_t)raw << 16);
+                nz |= (raw & 0x7FFFu) != 0;
+            }
+        }
+        unsigned mask = __ballot_sync(0xFFFFFFFFu, nz);
+        if (mask == 0u) continue;   // warp-uniform
+        uint2 sv[4];
+        #pragma unroll
+        for (int i = 0; i < 4; ++i)
+            sv[i] = __ldg(reinterpret_cast<const uint2*>(d + (size_t)jb * (size_t)N + row0 + 128 * i) + lane);
+        bool sc_ready = false;
+        float sc[16];
+        while (mask != 0u) {
+            int k[4];
+            bool v[4];
+            #pragma unroll
+            for (int u = 0; u < 4; ++u) {
+                v[u] = mask != 0u;
+                k[u] = v[u] ? (__ffs(mask) - 1) : k[0];
+                if (v[u]) mask &= mask - 1u;
+            }
+            uint32_t wq[4][4];
+            #pragma unroll
+            for (int u = 0; u < 4; ++u)
+                #pragma unroll
+                for (int i = 0; i < 4; ++i) {
+                    const uint32_t* src = reinterpret_cast<const uint32_t*>(q + (size_t)((jb << 5) + k[u]) * (size_t)N + row0);
+                    asm("ld.global.cs.u32 %0,[%1];" : "=r"(wq[u][i]) : "l"(src + lane + 32 * i));
+                }
+            if (!sc_ready) {
+                #pragma unroll
+                for (int i = 0; i < 4; ++i) {
+                    const float2 a = __half22float2(*reinterpret_cast<const __half2*>(&sv[i].x));
+                    const float2 b = __half22float2(*reinterpret_cast<const __half2*>(&sv[i].y));
+                    sc[4 * i] = a.x; sc[4 * i + 1] = a.y; sc[4 * i + 2] = b.x; sc[4 * i + 3] = b.y;
+                }
+                sc_ready = true;
+            }
+            float xs[4][MT];
+            #pragma unroll
+            for (int u = 0; u < 4; ++u)
+                #pragma unroll
+                for (int m = 0; m < MT; ++m) {
+                    const float t = __shfl_sync(0xFFFFFFFFu, xv[m], k[u]);
+                    xs[u][m] = v[u] ? t : 0.0f;   // a repeated column adds w * 0 = 0: no change
+                }
+            #pragma unroll
+            for (int u = 0; u < 4; ++u)
+                #pragma unroll
+                for (int i = 0; i < 4; ++i) {
+                    const uint32_t wx = wq[u][i] ^ 0x80808080u;
+                    #pragma unroll
+                    for (int c = 0; c < 4; ++c) {
+                        const float w = q8p_w(wx, c) * sc[4 * i + c];   // exact: int8 x fp16 fits fp32
+                        #pragma unroll
+                        for (int m = 0; m < MT; ++m) acc[m][4 * i + c] = fmaf(w, xs[u][m], acc[m][4 * i + c]);
+                    }
+                }
+        }
+    }
+    for (int m = 0; m < M; ++m) {   // uniform across the block
+        #pragma unroll
+        for (int mm = 0; mm < MT; ++mm) {
+            if (mm != m) continue;
+            #pragma unroll
+            for (int i = 0; i < 4; ++i)
+                *reinterpret_cast<float4*>(&red[wid][4 * lane + 128 * i]) =
+                    make_float4(acc[mm][4 * i], acc[mm][4 * i + 1], acc[mm][4 * i + 2], acc[mm][4 * i + 3]);
+        }
+        __syncthreads();
+        float* dst = part + ((size_t)split * (size_t)M + (size_t)m) * (size_t)N + row0;
+        for (int r = threadIdx.x; r < Q8T_ROWS; r += 128) dst[r] = (red[0][r] + red[1][r]) + (red[2][r] + red[3][r]);
+        __syncthreads();
+    }
+}
+
+template <typename OutT>
+__global__ void __launch_bounds__(256) k_q8t_reduce(const float* __restrict__ part, int nsplit, int M, int N, OutT* __restrict__ C) {
+    const int r = blockIdx.x * 256 + threadIdx.x, m = blockIdx.y;
+    if (r >= N) return;
+    float acc = 0.0f;
+    for (int sp = 0; sp < nsplit; ++sp) acc += __ldg(part + ((size_t)sp * (size_t)M + (size_t)m) * (size_t)N + r);
+    q8p_store(C, (int64_t)m * N + r, acc);
+}
+
+template <typename OutT>
+static bool q8t_try(const NcLinearWeight& W, const __nv_bfloat16* X, OutT* C, int M, cudaStream_t stream) {
+    if (W.q8t == nullptr || W.q8t_part == nullptr || M < 1 || M > Q8T_MMAX || !nc_q8t_enabled()) return false;
+    const int N = W.N, K = W.K, JPW = K / (128 * Q8T_NSPLIT);
+    const uint8_t* q = W.q8t;
+    const __half* d = reinterpret_cast<const __half*>(W.q8t + (size_t)N * (size_t)K);
+    const dim3 g(Q8T_NSPLIT, N / Q8T_ROWS);
+    if (M == 1) k_q8t_skip<1><<<g, 128, 0, stream>>>(q, d, X, W.q8t_part, M, N, K, JPW);
+    else if (M == 2) k_q8t_skip<2><<<g, 128, 0, stream>>>(q, d, X, W.q8t_part, M, N, K, JPW);
+    else k_q8t_skip<4><<<g, 128, 0, stream>>>(q, d, X, W.q8t_part, M, N, K, JPW);
+    k_q8t_reduce<OutT><<<dim3((N + 255) / 256, M), 256, 0, stream>>>(W.q8t_part, Q8T_NSPLIT, M, N, C);
+    return true;
+}
+
 // Host dispatch: true when a P100 kernel ran. Only sm_60 cards, Q8_0, M <= 4, aligned operands, K % 256 == 0, and the shapes where
 // the micro-bench won on both P100-16 and P100-12; everything else keeps the DP4A kernel. STRATA_NC_P100_Q8=0 turns it off.
 template <typename OutT>
@@ -1786,6 +1930,27 @@ void launch_dequant_t(NcQuantType qt, const uint8_t* src, DstT* dst, int64_t tot
 
 }  // namespace
 
+// I-038 public helpers (declared in nc_kernels.cuh)
+bool nc_q8t_enabled() {
+    static const bool on = [] {
+        const char* e = std::getenv("STRATA_NC_Q8T");
+        return !(e != nullptr && e[0] == '0');
+    }();
+    return on;
+}
+size_t nc_q8t_bytes(int N, int K) { return (size_t)N * (size_t)K + (size_t)N * (size_t)(K / 32) * 2u; }
+size_t nc_q8t_part_floats() { return (size_t)Q8T_NSPLIT * Q8T_MMAX * Q8T_NMAX; }
+bool nc_q8t_shape_ok(const NcLinearWeight& W) {
+    return W.qtype == NcQuantType::Q8_0 && W.raw != nullptr && W.N > 0 && W.N <= Q8T_NMAX && (W.N % Q8T_ROWS) == 0 &&
+           W.K % (128 * Q8T_NSPLIT) == 0;
+}
+void nc_q8t_build(const NcLinearWeight& W, uint8_t* dst, cudaStream_t stream) {
+    const int64_t n = (int64_t)W.N * (W.K / 32);
+    k_q8_0_to_colmajor<<<(unsigned)((n + 255) / 256), 256, 0, stream>>>(
+        W.raw, dst, reinterpret_cast<__half*>(dst + (size_t)W.N * (size_t)W.K), W.N, W.K);
+}
+
+
 // ============================================================================
 // Public Host Dispatch API
 // ============================================================================
@@ -1884,6 +2049,7 @@ void nc_kquant_linear(cublasHandle_t handle,
 
     if (M <= 6) {
         // P100: exact FP32 Q8_0 decode / verify GEMV on the bf16 activation (no int8 activation image needed).
+        if (W.qtype == NcQuantType::Q8_0 && q8t_try<__nv_bfloat16>(W, A, C, M, stream)) return;   // I-038 (column copy)
         if (W.qtype == NcQuantType::Q8_0 && q8p_try<__nv_bfloat16>(W.raw, A, C, M, N, K, stream)) return;
         const uint8_t* img = A_act_img;
         if (img == nullptr) {

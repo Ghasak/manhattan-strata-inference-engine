@@ -131,7 +131,19 @@ struct NcLinearWeight {
     int            N      = 0;
     int            K      = 0;
     bool           is_fp8 = false;        // kept in sync with qtype == FP8_B32 for unit tests
+    // I-038: optional Q8_0 column-layout COPY (q[K][N] int8 + d[K/32][N] fp16) for down projections fed by relu^2, used by
+    // decode / verify (M <= 4) on sm < 80 to skip the zero input columns; q8t_part = per-card partial-sum scratch.
+    uint8_t*       q8t      = nullptr;
+    float*         q8t_part = nullptr;
 };
+
+// I-038 (lead patch 2026-12-25): relu^2 zero skip for Q8_0 down projections (dense FFN w2, shared expert w2) in decode /
+// verify. Builds the column copy of W (row-layout Q8_0, N x K) into dst (N * K * 34 / 32 bytes). STRATA_NC_Q8T=0 = off.
+bool nc_q8t_enabled();
+size_t nc_q8t_bytes(int N, int K);
+size_t nc_q8t_part_floats();   // scratch floats one card needs (max splits x 4 tokens x N_MAX)
+bool nc_q8t_shape_ok(const NcLinearWeight& W);
+void nc_q8t_build(const NcLinearWeight& W, uint8_t* dst, cudaStream_t stream);
 
 // Dispatch ANY NcLinearWeight type (optional pre-quantized Q8_1 activation image A_act_img + scratch act_scratch)
 void nc_linear(cublasHandle_t handle,
@@ -250,6 +262,11 @@ void nc_kv_cache_append(const __nv_bfloat16* k, const __nv_bfloat16* v,
 void nc_idx_k_cache_append(const __nv_bfloat16* k_idx, __nv_bfloat16* idx_k_cache,
                            int pos_start, int T, int idx_dim, cudaStream_t stream);
 
+// I-001 part 2: sampled-threshold top-k for T > 1 at long context (STRATA_NC_TOPK_SAMPLED=0 = the old one-block radix).
+bool nc_topk_sampled_enabled();
+// Test hook: top-k of a score matrix (row t holds pos_start + t + 1 scores) with the old radix or the sampled kernel.
+void nc_dsa_topk_from_scores(const float* scores, int score_stride, int32_t* topk_out, int pos_start, int T, int topk,
+                             bool sampled, cudaStream_t stream);
 void nc_dsa_indexer_topk(const __nv_bfloat16* q_idx, const __nv_bfloat16* w_idx,
                          const __nv_bfloat16* idx_k_cache,
                          float* score_scratch, int32_t* topk_out,
@@ -303,7 +320,8 @@ void nc_mxfp4_experts_gpu_batched(
     __nv_bfloat16* inter_scratch,
     float* latent_accum,
     int n_tasks, int latent_dim, int inter_dim, float clamp_scale,
-    cudaStream_t stream);
+    cudaStream_t stream,
+    bool w2t = false, float* w2t_part = nullptr, int w2t_cap = 0);   // w2t: W2 in column layout (see nc_w2t_enabled)
 
 struct GpuExpertGroup {
     const uint8_t* w1_packed;
@@ -339,7 +357,24 @@ void nc_mxfp4_experts_gpu_grouped(
     __nv_bfloat16* inter_scratch,
     float* latent_accum,
     int latent_dim, int inter_dim, float clamp_scale,
-    cudaStream_t stream, bool use_tc = false, bool use_tile = false);
+    cudaStream_t stream, bool use_tc = false, bool use_tile = false,
+    bool w2t = false, float* w2t_part = nullptr, int w2t_cap = 0, int n_slots = 0);   // n_slots = tasks the groups cover
+
+// Lead patch (I-020, 2026-12-25): routed-expert W2 in COLUMN layout with relu^2 zero skip, for cards without the tensor-core
+// path (sm < 80). Per expert the W2 bytes are transposed at load time (same size): q[j][L/2] (column j = the L weights of inter
+// unit j, two rows a byte, low nibble = even row) and s[j/32][L] (e8m0 per 32-column block and row). The relu^2 output of
+// the W1 step is exactly 0 for most units (~86 % in decode), and a 0 adds nothing, so the W2 kernels read only the columns
+// whose activation is not 0 (decode / verify: per-column kernel + a fixed-order reduce; prefill tiles: MODE 2 loader). Same
+// weights and products as the row layout; only the fp32 summation order differs. The engine sets it per MoE layer only when
+// all routed experts of the layer live in that card's VRAM (no host, peer, cold or CPU copy reads W2). STRATA_NC_W2T=0 = off.
+bool nc_w2t_enabled();
+// --decode-fast MTP verify (T > 1, MXFP4): one task per (token, pick) through the batched kernels instead of the 8-token
+// grouped packet (P100 bench, 30 distinct picks: 319 vs 495 us row layout). STRATA_NC_VERIFY_BATCHED=0 = grouped (old).
+bool nc_verify_batched();
+// Transposes one expert's W2 (row layout q: L x I/2 bytes, s: L x I/32) into the column layout above, in place.
+void nc_mxfp4_w2_to_colmajor(uint8_t* q, uint8_t* s, int latent_dim, int inter_dim);
+// Floats of [L] rows the W2 column kernels need as scratch per card (nsplit x task slots); 0 = cannot run.
+constexpr int NC_W2T_PART_ROWS = 2560;
 
 // Lead patch (I-006, 2026-12-24): tiled fp32 grouped MXFP4 prefill kernel for cards without the tensor-core path (sm < 80:
 // P100, V100). Groups of up to 64 tokens of one expert; the planner must build those groups only when this returns true for
