@@ -746,6 +746,40 @@ static void bench_w2t_decode() {
                         1000.0 * ms / iters, 100.0 * (double)z / (double)h.size());
         }
     }
+    // prefill tiles: 64 groups x 64 tokens (4,096 slots) over the 32 experts, W1 + W2 tiles, row vs column (MODE 2)
+    {
+        const int G = 64, TT = G * 64;
+        __nv_bfloat16 *plat, *pinter; float* pacc; int32_t* ptok; float* pw; GpuExpertGroup* pg;
+        cudaMalloc(&plat, (size_t)TT * L * 2); cudaMalloc(&pinter, (size_t)TT * I * 2); cudaMalloc(&pacc, (size_t)TT * L * 4);
+        cudaMalloc(&ptok, TT * 4); cudaMalloc(&pw, TT * 4); cudaMalloc(&pg, G * sizeof(GpuExpertGroup));
+        std::vector<__nv_bfloat16> hl((size_t)TT * L);
+        for (auto& v : hl) v = __float2bfloat16(nd(rng));
+        cudaMemcpy(plat, hl.data(), hl.size() * 2, cudaMemcpyHostToDevice);
+        std::vector<int32_t> ht(TT); std::vector<float> hw(TT, 0.1f);
+        for (int t = 0; t < TT; ++t) ht[t] = (t * 7) % TT;
+        cudaMemcpy(ptok, ht.data(), TT * 4, cudaMemcpyHostToDevice);
+        cudaMemcpy(pw, hw.data(), TT * 4, cudaMemcpyHostToDevice);
+        for (int w = 0; w < 2; ++w) {
+            const uint8_t* base = w ? dcol : drow;
+            std::vector<GpuExpertGroup> hg(G);
+            for (int gi = 0; gi < G; ++gi) {
+                const uint8_t* b = base + (size_t)(gi % NE) * eb;
+                hg[gi] = GpuExpertGroup{b, b + q1, b + q1 + s1, b + q1 + s1 + q2, gi * 64, 64};
+            }
+            cudaMemcpy(pg, hg.data(), G * sizeof(GpuExpertGroup), cudaMemcpyHostToDevice);
+            auto call = [&]() {
+                nc_mxfp4_experts_gpu_grouped(plat, pg, G, ptok, pw, pinter, pacc, L, I, 16.0f, 0, false, true,
+                                             w != 0, dpart, NC_W2T_PART_ROWS, TT);
+            };
+            for (int i = 0; i < 3; ++i) call();
+            cudaEventRecord(e0);
+            for (int i = 0; i < 20; ++i) call();
+            cudaEventRecord(e1); cudaEventSynchronize(e1);
+            float ms = 0; cudaEventElapsedTime(&ms, e0, e1);
+            std::printf("[BENCH] prefill tiles 64 x 64 tokens %s: %8.1f us/call\n", w ? "column (MODE 2)" : "row (MODE 1)   ", 1000.0 * ms / 20);
+        }
+        cudaFree(plat); cudaFree(pinter); cudaFree(pacc); cudaFree(ptok); cudaFree(pw); cudaFree(pg);
+    }
     cudaFree(drow); cudaFree(dcol); cudaFree(dlat); cudaFree(dinter); cudaFree(dacc); cudaFree(dpart);
     cudaFree(dwts); cudaFree(dtok); cudaFree(dgrp); cudaFree(dptr);
 }
