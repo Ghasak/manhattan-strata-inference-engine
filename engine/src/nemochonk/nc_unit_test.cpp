@@ -3598,8 +3598,123 @@ static bool test_decode_serve_path() {
     return ok;
 }
 
+
+// DSA-01: the MTP-verify scorer (T = 2..6 rows, each key read once) gives bit-identical scores to the per-row vec scorer,
+// and the multi-CTA top-k picks the same set as the one-CTA sampled top-k (also on a forced fallback: all scores tied).
+static bool test_dsa_dec_multi() {
+    const int H = 4, D = 128, K = 2048, pos_start = 70000;
+    const int kv_max = pos_start + 6;
+    std::mt19937 rng(9001);
+    std::uniform_real_distribution<float> dist(-1.0f, 1.0f);
+    std::vector<uint16_t> hq((size_t)6 * H * D), hw((size_t)6 * H), hk((size_t)kv_max * D);
+    for (auto& v : hq) v = f32_to_bf16(dist(rng));
+    for (auto& v : hw) v = f32_to_bf16(dist(rng));
+    for (auto& v : hk) v = f32_to_bf16(dist(rng));
+    __nv_bfloat16 *dq, *dw, *dk; float *d_a, *d_b; int32_t *d_ta, *d_tb; uint32_t* d_scr;
+    const size_t sb = (size_t)6 * kv_max * sizeof(float);
+    cudaMalloc(&dq, hq.size() * 2); cudaMalloc(&dw, hw.size() * 2); cudaMalloc(&dk, hk.size() * 2);
+    cudaMalloc(&d_a, sb); cudaMalloc(&d_b, sb);
+    cudaMalloc(&d_ta, (size_t)6 * K * 4); cudaMalloc(&d_tb, (size_t)6 * K * 4);
+    cudaMalloc(&d_scr, ((size_t)2052 + kv_max) * 4);
+    cudaMemcpy(dq, hq.data(), hq.size() * 2, cudaMemcpyHostToDevice);
+    cudaMemcpy(dw, hw.data(), hw.size() * 2, cudaMemcpyHostToDevice);
+    cudaMemcpy(dk, hk.data(), hk.size() * 2, cudaMemcpyHostToDevice);
+    bool ok = true;
+    long long bad_scores = 0, bad_sets = 0, bad_tie = 0;
+    for (int T : {2, 3, 6}) {
+        const int max_kv = pos_start + T;
+        cudaMemset(d_a, 0, sb); cudaMemset(d_b, 0, sb);
+        nc_dsa_dec_multi_force(1);
+        nc_dsa_indexer_topk(dq, dw, dk, d_a, d_ta, pos_start, T, H, D, K, 0, nullptr, false, true);   // multi scorer
+        nc_dsa_dec_multi_force(0);
+        for (int t = 0; t < T; ++t)   // the vec scorer, one row at a time, into row t of a max_kv-stride matrix
+            nc_dsa_indexer_topk(dq + (size_t)t * H * D, dw + (size_t)t * H, dk, d_b + (size_t)t * max_kv, d_tb,
+                                pos_start + t, 1, H, D, K, 0, nullptr, false, true);
+        cudaDeviceSynchronize();
+        std::vector<float> a((size_t)T * max_kv), b(a.size());
+        cudaMemcpy(a.data(), d_a, a.size() * 4, cudaMemcpyDeviceToHost);
+        cudaMemcpy(b.data(), d_b, b.size() * 4, cudaMemcpyDeviceToHost);
+        // row t of d_b was written by its own T = 1 call
+        for (int t = 0; t < T; ++t)
+            for (int j = 0; j <= pos_start + t; ++j)
+                if (std::memcmp(&a[(size_t)t * max_kv + j], &b[(size_t)t * max_kv + j], 4) != 0) ++bad_scores;
+        // top-k: sampled one-CTA vs multi-CTA on the same score matrix
+        nc_dsa_topk_from_scores(d_a, max_kv, d_tb, pos_start, T, K, true, 0);
+        nc_dsa_mtopk_from_scores(d_a, max_kv, d_ta, pos_start, T, K, d_scr, 0);
+        cudaDeviceSynchronize();
+        std::vector<int32_t> ta((size_t)T * K), tb(ta.size());
+        cudaMemcpy(ta.data(), d_ta, ta.size() * 4, cudaMemcpyDeviceToHost);
+        cudaMemcpy(tb.data(), d_tb, tb.size() * 4, cudaMemcpyDeviceToHost);
+        for (int t = 0; t < T; ++t) {
+            std::set<int32_t> sa(ta.begin() + (size_t)t * K, ta.begin() + (size_t)(t + 1) * K);
+            std::set<int32_t> sbs(tb.begin() + (size_t)t * K, tb.begin() + (size_t)(t + 1) * K);
+            if (sa.size() != (size_t)K) ++bad_sets;
+            for (int32_t x : sbs) if (!sa.count(x)) ++bad_sets;
+        }
+    }
+    // forced fallback: every score equal -> more candidates than CAP -> full radix; any K distinct indices are right
+    {
+        const int T = 3, max_kv = pos_start + T;
+        std::vector<float> ones((size_t)T * max_kv, 0.5f);
+        cudaMemcpy(d_a, ones.data(), ones.size() * 4, cudaMemcpyHostToDevice);
+        nc_dsa_mtopk_from_scores(d_a, max_kv, d_ta, pos_start, T, K, d_scr, 0);
+        cudaDeviceSynchronize();
+        std::vector<int32_t> ta((size_t)T * K);
+        cudaMemcpy(ta.data(), d_ta, ta.size() * 4, cudaMemcpyDeviceToHost);
+        for (int t = 0; t < T; ++t) {
+            std::set<int32_t> sa(ta.begin() + (size_t)t * K, ta.begin() + (size_t)(t + 1) * K);
+            if (sa.size() != (size_t)K || *sa.begin() < 0 || *sa.rbegin() > pos_start + t) ++bad_tie;
+        }
+    }
+    nc_dsa_dec_multi_force(-1);
+    const cudaError_t ce = cudaGetLastError();
+    cudaFree(dq); cudaFree(dw); cudaFree(dk); cudaFree(d_a); cudaFree(d_b); cudaFree(d_ta); cudaFree(d_tb); cudaFree(d_scr);
+    ok = ce == cudaSuccess && bad_scores == 0 && bad_sets == 0 && bad_tie == 0;
+    std::printf("[%s] DSA-01 verify scorer + multi-CTA top-k (T=2,3,6 at %d keys): score bit diffs=%lld, set diffs=%lld, tie fallback=%lld, cuda=%s\n",
+                ok ? "PASS/CHECK" : "FAIL", pos_start, bad_scores, bad_sets, bad_tie, cudaGetErrorString(ce));
+    return ok;
+}
+
+// NC_UT_DSA_DEC_BENCH=1: scorer + top-k time per DSA layer for decode (T=1) and MTP verify (T=3), old vs DSA-01.
+static void bench_dsa_dec() {
+    const int H = 4, D = 128, K = 2048;
+    for (int kv : {113112, 400000, 1048570}) {
+        std::vector<uint16_t> hk((size_t)kv * D), hq((size_t)6 * H * D), hw((size_t)6 * H);
+        std::mt19937 rng(7);
+        std::uniform_real_distribution<float> dist(-1.0f, 1.0f);
+        for (auto& v : hk) v = f32_to_bf16(dist(rng));
+        for (auto& v : hq) v = f32_to_bf16(dist(rng));
+        for (auto& v : hw) v = f32_to_bf16(dist(rng));
+        __nv_bfloat16 *dq, *dw, *dk; float* dsc; int32_t* dtk; uint32_t* dscr;
+        cudaMalloc(&dq, hq.size() * 2); cudaMalloc(&dw, hw.size() * 2); cudaMalloc(&dk, hk.size() * 2);
+        cudaMalloc(&dsc, (size_t)6 * kv * 4); cudaMalloc(&dtk, (size_t)6 * K * 4); cudaMalloc(&dscr, ((size_t)2052 + kv) * 4);
+        cudaMemcpy(dq, hq.data(), hq.size() * 2, cudaMemcpyHostToDevice);
+        cudaMemcpy(dw, hw.data(), hw.size() * 2, cudaMemcpyHostToDevice);
+        cudaMemcpy(dk, hk.data(), hk.size() * 2, cudaMemcpyHostToDevice);
+        for (int T : {1, 3}) {
+            float ms[2] = {0, 0};
+            for (int mode = 0; mode < 2; ++mode) {
+                nc_dsa_dec_multi_force(mode);
+                const int ps = kv - T;
+                for (int w = 0; w < 3; ++w) nc_dsa_indexer_topk(dq, dw, dk, dsc, dtk, ps, T, H, D, K, 0, dscr);
+                cudaEvent_t e0, e1; cudaEventCreate(&e0); cudaEventCreate(&e1);
+                cudaEventRecord(e0);
+                for (int it = 0; it < 20; ++it) nc_dsa_indexer_topk(dq, dw, dk, dsc, dtk, ps, T, H, D, K, 0, dscr);
+                cudaEventRecord(e1); cudaEventSynchronize(e1);
+                cudaEventElapsedTime(&ms[mode], e0, e1); ms[mode] /= 20.0f;
+                cudaEventDestroy(e0); cudaEventDestroy(e1);
+            }
+            std::printf("[BENCH] DSA decode kv=%d T=%d: old %.3f ms  DSA-01 %.3f ms  (%.2fx) per DSA layer\n",
+                        kv, T, ms[0], ms[1], ms[0] / (ms[1] + 1e-9f));
+        }
+        nc_dsa_dec_multi_force(-1);
+        cudaFree(dq); cudaFree(dw); cudaFree(dk); cudaFree(dsc); cudaFree(dtk); cudaFree(dscr);
+    }
+}
+
 int main() {
     if (std::getenv("NC_UT_W2T_BENCH")) { bench_w2t_decode(); return 0; }
+    if (std::getenv("NC_UT_DSA_DEC_BENCH")) { bench_dsa_dec(); return 0; }
     std::setvbuf(stdout, nullptr, _IONBF, 0);
     bool ok = true;
     ok &= test_auto_cpu_threads();
@@ -3613,6 +3728,7 @@ int main() {
     ok &= test_gdp_warp_fast_paths();
     ok &= test_gdp_wy_prefill_parity();
     ok &= test_dsa_radix_topk_and_mqa();
+    ok &= test_dsa_dec_multi();
     ok &= test_fp8_block32_linear();
     ok &= test_prefill_bf16_f16_linear();
     ok &= test_grouped_cpu_mxfp4();

@@ -267,6 +267,14 @@ bool nc_topk_sampled_enabled();
 // Test hook: top-k of a score matrix (row t holds pos_start + t + 1 scores) with the old radix or the sampled kernel.
 void nc_dsa_topk_from_scores(const float* scores, int score_stride, int32_t* topk_out, int pos_start, int T, int topk,
                              bool sampled, cudaStream_t stream);
+// DSA-01: MTP-verify decode (T = 2..6) scorer reads each index key once for all rows, and the long-context top-k runs over
+// many CTAs (STRATA_NC_DSA_DEC_MULTI=0 = the old per-row scorer + one-CTA-per-row top-k).
+bool nc_dsa_dec_multi_enabled();
+void nc_dsa_dec_multi_force(int on);   // test hook: 1 / 0 force the DSA-01 paths on / off, -1 = environment
+// Test hook (DSA-01): multi-CTA top-k of a score matrix (row t holds pos_start + t + 1 scores); scratch must hold
+// 2 * T + 2 * T * 5120 uint32.
+void nc_dsa_mtopk_from_scores(const float* scores, int score_stride, int32_t* topk_out, int pos_start, int T, int topk,
+                              uint32_t* scratch, cudaStream_t stream);
 void nc_dsa_indexer_topk(const __nv_bfloat16* q_idx, const __nv_bfloat16* w_idx,
                          const __nv_bfloat16* idx_k_cache,
                          float* score_scratch, int32_t* topk_out,

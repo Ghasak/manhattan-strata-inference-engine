@@ -2740,6 +2740,75 @@ k_dsa_indexer_scores_vec(const __nv_bfloat16* __restrict__ q_idx,
     }
 }
 
+// DSA-01 (ours, 2026-12-25): the decode / MTP-verify scorer for T = 2..6 query rows. The vec kernel above reads every
+// key row once PER query row (grid y = T), so an MTP depth-2 verify (T = 3) reads the whole index cache 3 times per DSA
+// layer: 87 MB at 113k, 307 MB at 400k, 768 MB at 1M tokens. Here one CTA reads 8 keys once and scores them for all T
+// rows. The per-(row, key) arithmetic is the vec kernel's, in the same order, so the scores are bit-identical.
+template <int NT>
+__global__ void __launch_bounds__(128, 4)
+k_dsa_indexer_scores_vec_multi(const __nv_bfloat16* __restrict__ q_idx,
+                               const __nv_bfloat16* __restrict__ w_idx,
+                               const __nv_bfloat16* __restrict__ idx_k_cache,
+                               float* __restrict__ scores,
+                               int pos_start, int score_stride, int idx_heads, float w_scale) {
+    const int tid = threadIdx.x;
+    const int hw = tid >> 4;
+    const int slane = tid & 15;
+    __shared__ uint4 s_q[NT][8][16];
+    __shared__ float s_w[NT][8];
+    const int nq_vecs = idx_heads * 16;
+    for (int i = tid; i < NT * nq_vecs; i += 128) {
+        const int t = i / nq_vecs, r = i - t * nq_vecs;
+        s_q[t][r >> 4][r & 15] = __ldg(reinterpret_cast<const uint4*>(q_idx + (int64_t)t * idx_heads * 128 + (int64_t)(r >> 4) * 128) + (r & 15));
+    }
+    for (int i = tid; i < NT * idx_heads; i += 128) {
+        const int t = i / idx_heads, h = i - t * idx_heads;
+        s_w[t][h] = nc_bf16_to_f32_dev(w_idx[(int64_t)t * idx_heads + h]) * w_scale;
+    }
+    __syncthreads();
+
+    const int j = blockIdx.x * 8 + hw;
+    const bool valid = (j <= pos_start + NT - 1);
+    const uint4 kb = valid
+        ? __ldg(reinterpret_cast<const uint4*>(idx_k_cache + (int64_t)j * 128) + slane)
+        : make_uint4(0u, 0u, 0u, 0u);
+    const float2 k01 = nc_bf162_to_f32x2_dev(kb.x);
+    const float2 k23 = nc_bf162_to_f32x2_dev(kb.y);
+    const float2 k45 = nc_bf162_to_f32x2_dev(kb.z);
+    const float2 k67 = nc_bf162_to_f32x2_dev(kb.w);
+    #pragma unroll
+    for (int t = 0; t < NT; ++t) {
+        float total = 0.0f;
+        for (int h = 0; h < idx_heads; ++h) {
+            const uint4 qb = s_q[t][h][slane];
+            const float2 q01 = nc_bf162_to_f32x2_dev(qb.x);
+            const float2 q23 = nc_bf162_to_f32x2_dev(qb.y);
+            const float2 q45 = nc_bf162_to_f32x2_dev(qb.z);
+            const float2 q67 = nc_bf162_to_f32x2_dev(qb.w);
+            float dot = q01.x * k01.x + q01.y * k01.y
+                      + q23.x * k23.x + q23.y * k23.y
+                      + q45.x * k45.x + q45.y * k45.y
+                      + q67.x * k67.x + q67.y * k67.y;
+            dot += __shfl_xor_sync(0xFFFFFFFFu, dot, 8);
+            dot += __shfl_xor_sync(0xFFFFFFFFu, dot, 4);
+            dot += __shfl_xor_sync(0xFFFFFFFFu, dot, 2);
+            dot += __shfl_xor_sync(0xFFFFFFFFu, dot, 1);
+            if (slane == 0) total = fmaf(s_w[t][h], fmaxf(0.0f, dot), total);
+        }
+        if (slane == 0 && j <= pos_start + t) scores[(int64_t)t * score_stride + j] = total;
+    }
+}
+
+static int g_dsa_dec_multi_force = -1;   // test hook (nc_dsa_dec_multi_force): -1 = the environment decides
+void nc_dsa_dec_multi_force(int on) { g_dsa_dec_multi_force = on; }
+bool nc_dsa_dec_multi_enabled() {
+    static const bool on = [] {
+        const char* e = std::getenv("STRATA_NC_DSA_DEC_MULTI");
+        return !(e != nullptr && e[0] == '0');
+    }();
+    return g_dsa_dec_multi_force >= 0 ? g_dsa_dec_multi_force != 0 : on;
+}
+
 // Tensor Core (sm_80+/sm_89/sm_120a) DSA Lightning Indexer prefill scorer:
 // 32 query tokens x 32 keys per CTA (64 threads = 2 warps), 32x less K-cache DRAM traffic + BF16 WMMA TC.
 __global__ void __launch_bounds__(64, 8)
@@ -3120,6 +3189,117 @@ __global__ void __launch_bounds__(NC_TOPK_THREADS) k_dsa_topk_sampled(const floa
         if (float_to_ordered_u32(__ldg(s_row + j)) == kth) { const uint32_t p = atomicAdd(&s_wr, 1u); if ((int)p < topk) dst[p] = j; }
 }
 
+// DSA-01 (ours, 2026-12-25): the sampled-threshold top-k of k_dsa_topk_sampled, split over many CTAs for T = 2..6 rows at
+// long context. k_dsa_topk_sampled scans each row's kv_len scores with ONE CTA (T CTAs in all, on a 56-80 SM card). Here
+// (1) k_dsa_mtopk_thr: one CTA per row picks thr from the same S evenly spaced samples with the same rank rule; (2)
+// k_dsa_mtopk_scan: a (blocks x T) grid keeps every score >= thr as a candidate in a per-row global list (cap CAP);
+// (3) k_dsa_mtopk_finish: one CTA per row takes the exact k-th largest among the candidates and emits like the old kernel,
+// or falls back to the full one-block radix when the candidates are fewer than k or more than CAP. The chosen set is the
+// same as k_dsa_topk_sampled's; only the order of the k indices (atomic order, as before) and exact-tie picks can differ.
+// scratch (uint32): [0, T) thr, [T, 2T) count, then T x CAP keys, then T x CAP indices.
+__global__ void __launch_bounds__(NC_TOPK_THREADS) k_dsa_mtopk_thr(const float* __restrict__ scores, int score_stride,
+                                                                   int pos_start, int topk, uint32_t* __restrict__ scr) {
+    const int t = blockIdx.x, tid = threadIdx.x;
+    const int kv_len = pos_start + t + 1;
+    const float* s_row = scores + (int64_t)t * score_stride;
+    constexpr int S = NC_TOPK_SAMPLES;
+    __shared__ uint32_t c_key[S];
+    __shared__ uint32_t hist[256];
+    __shared__ uint32_t s_pref, s_rem;
+    for (int i = tid; i < S; i += blockDim.x)
+        c_key[i] = float_to_ordered_u32(__ldg(s_row + (int)(((long long)i * kv_len) / S)));
+    int r = (int)(((long long)S * topk * 5 + 4LL * kv_len - 1) / (4LL * kv_len)) + 8;
+    if (r > S) r = S;
+    const uint32_t thr = d_block_kth_key([&](int i) { return c_key[i]; }, S, r, hist, &s_pref, &s_rem);
+    if (tid == 0) { scr[t] = thr; scr[gridDim.x + t] = 0u; }
+}
+
+__global__ void __launch_bounds__(256) k_dsa_mtopk_scan(const float* __restrict__ scores, int score_stride, int pos_start,
+                                                        uint32_t* __restrict__ scr, int T) {
+    const int t = blockIdx.y, lane = threadIdx.x & 31;
+    const int kv_len = pos_start + t + 1;
+    const float* s_row = scores + (int64_t)t * score_stride;
+    const uint32_t thr = scr[t];
+    uint32_t* cnt = scr + T + t;
+    uint32_t* c_key = scr + 2 * T + (size_t)t * NC_TOPK_CAP;
+    uint32_t* c_idx = scr + 2 * T + (size_t)T * NC_TOPK_CAP + (size_t)t * NC_TOPK_CAP;
+    const int stride = gridDim.x * blockDim.x;
+    const int n_iter = (kv_len + stride - 1) / stride;   // the same trip count for every thread (warp ballots below)
+    for (int it = 0; it < n_iter; ++it) {
+        const int j = it * stride + blockIdx.x * blockDim.x + threadIdx.x;
+        const uint32_t key = (j < kv_len) ? float_to_ordered_u32(__ldg(s_row + j)) : 0u;
+        const bool pr = j < kv_len && key >= thr;
+        const unsigned bm = __ballot_sync(0xFFFFFFFFu, pr);
+        if (bm != 0u) {
+            const int leader = __ffs(bm) - 1;
+            uint32_t base = 0;
+            if (lane == leader) base = atomicAdd(cnt, (uint32_t)__popc(bm));
+            base = __shfl_sync(0xFFFFFFFFu, base, leader);
+            if (pr) {
+                const uint32_t p = base + (uint32_t)__popc(bm & ((1u << lane) - 1u));
+                if (p < (uint32_t)NC_TOPK_CAP) { c_key[p] = key; c_idx[p] = (uint32_t)j; }
+            }
+        }
+    }
+}
+
+__global__ void __launch_bounds__(NC_TOPK_THREADS) k_dsa_mtopk_finish(const float* __restrict__ scores, int score_stride,
+                                                                      int32_t* __restrict__ topk_out, int pos_start, int topk,
+                                                                      const uint32_t* __restrict__ scr, int T) {
+    const int t = blockIdx.x, tid = threadIdx.x;
+    const int kv_len = pos_start + t + 1;
+    int32_t* dst = topk_out + (int64_t)t * topk;
+    const float* s_row = scores + (int64_t)t * score_stride;
+    __shared__ uint32_t c_key[NC_TOPK_CAP];
+    __shared__ int32_t c_idx[NC_TOPK_CAP];
+    __shared__ uint32_t hist[256];
+    __shared__ uint32_t s_pref, s_rem, s_wr;
+    const uint32_t n = scr[T + t];
+    if (n >= (uint32_t)topk && n <= (uint32_t)NC_TOPK_CAP) {   // uniform across the block
+        const uint32_t* g_key = scr + 2 * T + (size_t)t * NC_TOPK_CAP;
+        const uint32_t* g_idx = scr + 2 * T + (size_t)T * NC_TOPK_CAP + (size_t)t * NC_TOPK_CAP;
+        for (int i = tid; i < (int)n; i += blockDim.x) { c_key[i] = g_key[i]; c_idx[i] = (int32_t)g_idx[i]; }
+        const uint32_t kth = d_block_kth_key([&](int i) { return c_key[i]; }, (int)n, topk, hist, &s_pref, &s_rem);
+        if (tid == 0) s_wr = 0;
+        __syncthreads();
+        for (int i = tid; i < (int)n; i += blockDim.x)
+            if (c_key[i] > kth) { const uint32_t p = atomicAdd(&s_wr, 1u); if ((int)p < topk) dst[p] = c_idx[i]; }
+        __syncthreads();
+        for (int i = tid; i < (int)n; i += blockDim.x)
+            if (c_key[i] == kth) { const uint32_t p = atomicAdd(&s_wr, 1u); if ((int)p < topk) dst[p] = c_idx[i]; }
+        return;
+    }
+    // fallback: the full radix over all scores (k_dsa_topk_sampled's rule)
+    const uint32_t kth = d_block_kth_key([&](int j) { return float_to_ordered_u32(__ldg(s_row + j)); }, kv_len, topk,
+                                         hist, &s_pref, &s_rem);
+    if (tid == 0) s_wr = 0;
+    __syncthreads();
+    for (int j = tid; j < kv_len; j += blockDim.x)
+        if (float_to_ordered_u32(__ldg(s_row + j)) > kth) { const uint32_t p = atomicAdd(&s_wr, 1u); if ((int)p < topk) dst[p] = j; }
+    __syncthreads();
+    for (int j = tid; j < kv_len; j += blockDim.x)
+        if (float_to_ordered_u32(__ldg(s_row + j)) == kth) { const uint32_t p = atomicAdd(&s_wr, 1u); if ((int)p < topk) dst[p] = j; }
+}
+
+// Scratch the multi-CTA top-k needs for T rows (uint32 elements).
+static inline size_t nc_mtopk_scratch_elems(int T) { return (size_t)2 * T + (size_t)2 * T * NC_TOPK_CAP; }
+
+static void nc_dsa_mtopk(const float* scores, int score_stride, int32_t* topk_out, int pos_start, int T, int topk,
+                         uint32_t* scr, cudaStream_t stream) {
+    const int max_kv = pos_start + T;
+    int nb = (max_kv + 4095) / 4096;
+    if (nb > 128) nb = 128;
+    k_dsa_mtopk_thr<<<T, NC_TOPK_THREADS, 0, stream>>>(scores, score_stride, pos_start, topk, scr);
+    k_dsa_mtopk_scan<<<dim3(nb, T), 256, 0, stream>>>(scores, score_stride, pos_start, scr, T);
+    k_dsa_mtopk_finish<<<T, NC_TOPK_THREADS, 0, stream>>>(scores, score_stride, topk_out, pos_start, topk, scr, T);
+}
+
+// Test hook (DSA-01): the multi-CTA top-k of a score matrix; scratch must hold nc_mtopk_scratch_elems(T) uint32.
+void nc_dsa_mtopk_from_scores(const float* scores, int score_stride, int32_t* topk_out, int pos_start, int T, int topk,
+                              uint32_t* scratch, cudaStream_t stream) {
+    nc_dsa_mtopk(scores, score_stride, topk_out, pos_start, T, topk, scratch, stream);
+}
+
 void nc_dsa_topk_from_scores(const float* scores, int score_stride, int32_t* topk_out, int pos_start, int T, int topk,
                              bool sampled, cudaStream_t stream) {
     if (T <= 0) return;
@@ -3310,6 +3490,16 @@ void nc_dsa_indexer_topk(const __nv_bfloat16* q_idx, const __nv_bfloat16* w_idx,
         dim3 grid_t((max_kv + 63) / 64, (T + 31) / 32);
         k_dsa_indexer_scores_tile<32><<<grid_t, 128, 0, stream>>>(
             q_idx, w_idx, idx_k_cache, score_scratch, pos_start, T, max_kv, idx_heads, w_scale);
+    } else if (T >= 2 && T <= 6 && idx_dim == 128 && idx_heads <= 8 && nc_dsa_dec_multi_enabled()) {
+        // DSA-01: MTP verify rows read each index key once
+        dim3 grid((max_kv + 7) / 8);
+        switch (T) {
+            case 2: k_dsa_indexer_scores_vec_multi<2><<<grid, 128, 0, stream>>>(q_idx, w_idx, idx_k_cache, score_scratch, pos_start, max_kv, idx_heads, w_scale); break;
+            case 3: k_dsa_indexer_scores_vec_multi<3><<<grid, 128, 0, stream>>>(q_idx, w_idx, idx_k_cache, score_scratch, pos_start, max_kv, idx_heads, w_scale); break;
+            case 4: k_dsa_indexer_scores_vec_multi<4><<<grid, 128, 0, stream>>>(q_idx, w_idx, idx_k_cache, score_scratch, pos_start, max_kv, idx_heads, w_scale); break;
+            case 5: k_dsa_indexer_scores_vec_multi<5><<<grid, 128, 0, stream>>>(q_idx, w_idx, idx_k_cache, score_scratch, pos_start, max_kv, idx_heads, w_scale); break;
+            default: k_dsa_indexer_scores_vec_multi<6><<<grid, 128, 0, stream>>>(q_idx, w_idx, idx_k_cache, score_scratch, pos_start, max_kv, idx_heads, w_scale); break;
+        }
     } else {
         dim3 grid((max_kv + 7) / 8, T);
         k_dsa_indexer_scores_vec<<<grid, 128, 0, stream>>>(
@@ -3317,6 +3507,13 @@ void nc_dsa_indexer_topk(const __nv_bfloat16* q_idx, const __nv_bfloat16* w_idx,
     }
 
     if (scores_only) return;
+    // DSA-01: T = 2..6 rows at long context: the sampled top-k over many CTAs. The engine's scratch holds 2052 + max_ctx
+    // uint32 >= 2052 + max_kv, which covers nc_mtopk_scratch_elems(6) = 61,452 once max_kv >= 65,536.
+    if (T >= 2 && T <= 6 && max_kv >= 65536 && topk_scratch != nullptr && nc_dsa_dec_multi_enabled() &&
+        nc_topk_sampled_enabled() && 2 * topk <= NC_TOPK_CAP && (size_t)2052 + (size_t)max_kv >= nc_mtopk_scratch_elems(T)) {
+        nc_dsa_mtopk(score_scratch, max_kv, topk_out, pos_start, T, topk, topk_scratch, stream);
+        return;
+    }
     if (T == 1 && max_kv > 8192 && max_kv > topk && topk_scratch != nullptr) {
         uint32_t* g_hist = topk_scratch;
         uint32_t* g_meta = topk_scratch + 2048;
