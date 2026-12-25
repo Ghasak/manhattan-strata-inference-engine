@@ -332,7 +332,8 @@ public:
 
     bool has_mmproj() const;
     bool encode_image_file(const std::string& path, std::vector<uint16_t>& out_bf16,
-                           int& out_tokens, std::string& err) const;
+                           int& out_tokens, std::string& err, int dev = -1) const;
+    std::vector<int> image_encode_devices() const;   // FIX-01: devices with room for a parallel image encode
     bool encode_image_url(const std::string& url, std::vector<uint16_t>& out_bf16,
                           int& out_tokens, std::string& err) const;
 

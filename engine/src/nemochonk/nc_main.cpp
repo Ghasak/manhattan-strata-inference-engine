@@ -431,19 +431,80 @@ int run_serve(NcEngine& eng, const NcEngineOpts& opts) {
                 size_t img_total_tokens = 0;
                 bool img_encode_err = false;
                 auto t0 = std::chrono::steady_clock::now();
-                for (size_t k = 0; k < image_paths.size(); ++k) {
-                    if (is_stopped()) {
-                        stopped_prefill = true;
-                        break;
+                // FIX-01 (lead patch 2026-12-25): (1) chat clients resend every image on every turn: keep the last 16
+                // encoded images (key = FNV-1a 64 of the file bytes + size); (2) images not in the cache are encoded at
+                // the same time, one device each (eng.image_encode_devices(): enough free VRAM, most free first).
+                struct ImgCacheEnt { uint64_t h = 0; size_t n = 0; std::vector<uint16_t> bf16; int tokens = 0; };
+                static std::vector<ImgCacheEnt> img_cache;
+                const size_t n_img = image_paths.size();
+                std::vector<uint64_t> img_h(n_img, 1469598103934665603ULL);
+                std::vector<size_t> img_n(n_img, 0);
+                std::vector<size_t> misses;
+                for (size_t k = 0; k < n_img; ++k) {
+                    std::FILE* fp = std::fopen(image_paths[k].c_str(), "rb");
+                    if (fp) {
+                        unsigned char buf[65536];
+                        size_t got;
+                        while ((got = std::fread(buf, 1, sizeof(buf), fp)) > 0) {
+                            for (size_t bi = 0; bi < got; ++bi) { img_h[k] ^= buf[bi]; img_h[k] *= 1099511628211ULL; }
+                            img_n[k] += got;
+                        }
+                        std::fclose(fp);
                     }
-                    if (!eng.encode_image_file(image_paths[k], enc_imgs[k].bf16, enc_imgs[k].tokens, err)) {
-                        std::printf("ERR %s\n", err.c_str());
-                        std::fflush(stdout);
-                        img_encode_err = true;
-                        break;
+                    bool hit = false;
+                    for (size_t ci = 0; ci < img_cache.size() && img_n[k] > 0; ++ci) {
+                        if (img_cache[ci].h == img_h[k] && img_cache[ci].n == img_n[k]) {
+                            enc_imgs[k].bf16 = img_cache[ci].bf16;
+                            enc_imgs[k].tokens = img_cache[ci].tokens;
+                            ImgCacheEnt e = std::move(img_cache[ci]);
+                            img_cache.erase(img_cache.begin() + (long)ci);
+                            img_cache.push_back(std::move(e));   // most recent last
+                            hit = true;
+                            break;
+                        }
                     }
-                    img_total_tokens += (size_t)enc_imgs[k].tokens + 1; // vision tokens + [IMG_END]
+                    if (hit) std::fprintf(stderr, "[mmproj] image %zu: cache hit (%d vision tokens)\n", k, enc_imgs[k].tokens);
+                    else misses.push_back(k);
                 }
+                if (!misses.empty() && is_stopped()) stopped_prefill = true;
+                if (!misses.empty() && !stopped_prefill) {
+                    std::vector<int> devs = eng.image_encode_devices();
+                    if (devs.empty()) devs.push_back(-1);
+                    const size_t n_thr = std::min(devs.size(), misses.size());
+                    std::vector<std::string> errs(n_img);
+                    std::vector<char> ok_img(n_img, 1);
+                    auto work = [&](size_t t) {
+                        for (size_t i = t; i < misses.size(); i += n_thr) {
+                            const size_t k = misses[i];
+                            if (!eng.encode_image_file(image_paths[k], enc_imgs[k].bf16, enc_imgs[k].tokens, errs[k], devs[t])) {
+                                // a device that could not run it (e.g. VRAM taken meanwhile): one retry on the load device
+                                errs[k].clear();
+                                if (!eng.encode_image_file(image_paths[k], enc_imgs[k].bf16, enc_imgs[k].tokens, errs[k], -1)) ok_img[k] = 0;
+                            }
+                        }
+                    };
+                    if (n_thr <= 1) {
+                        work(0);
+                    } else {
+                        std::vector<std::thread> th;
+                        for (size_t t = 0; t < n_thr; ++t) th.emplace_back(work, t);
+                        for (auto& x : th) x.join();
+                    }
+                    for (size_t k : misses) {
+                        if (!ok_img[k]) {
+                            std::printf("ERR %s\n", errs[k].c_str());
+                            std::fflush(stdout);
+                            img_encode_err = true;
+                            break;
+                        }
+                        if (img_n[k] > 0) {
+                            if (img_cache.size() >= 16) img_cache.erase(img_cache.begin());
+                            img_cache.push_back(ImgCacheEnt{img_h[k], img_n[k], enc_imgs[k].bf16, enc_imgs[k].tokens});
+                        }
+                    }
+                }
+                for (size_t k = 0; k < n_img && !img_encode_err && !stopped_prefill; ++k)
+                    img_total_tokens += (size_t)enc_imgs[k].tokens + 1; // vision tokens + [IMG_END]
                 if (img_encode_err) continue;
                 if (stopped_prefill) {
                     pp_ms = std::chrono::duration<double, std::milli>(
