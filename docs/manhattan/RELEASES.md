@@ -11,9 +11,38 @@ format. The upstream base is recorded in every row.
 
 | Version | Date | Upstream base | Model(s) | Headline | Enhancements | Rig build / profile | Status |
 |---|---|---|---|---|---|---|---|
-| [v0.2.0](#v020) | 2026-12-25 | Strata v0.2.41 (`b931c306`) | NemoChonk-Nano-95B-A7B (Mistral 5 Nano) | Faster decode (W2 column layout, Q8_0 down projections) and long prompts (sampled top-k, sparse MQA, re-fitted pipe) | E-016 … E-020 | build-018 / profile-020 | **live** (since 2026-12-25 12:26 JST) |
+| [v0.2.1](#v021) | 2026-12-25 | Strata v0.2.41 (`b931c306`) | NemoChonk-Nano-95B-A7B (Mistral 5 Nano) | Hotfix: fast image encoding (GPU patch embed / merger / encoder blocks, parallel per-card encode, image cache) | E-021 | build-019 / profile-021 | **live** (since 2026-12-25 17:33 JST) |
+| [v0.2.0](#v020) | 2026-12-25 | Strata v0.2.41 (`b931c306`) | NemoChonk-Nano-95B-A7B (Mistral 5 Nano) | Faster decode (W2 column layout, Q8_0 down projections) and long prompts (sampled top-k, sparse MQA, re-fitted pipe) | E-016 … E-020 | build-018 / profile-020 | superseded by v0.2.1 (rollback) |
 | [v0.1.0](#v010) | 2026-12-25 | Strata v0.2.41 (`b931c306`) | NemoChonk-Nano-95B-A7B (Mistral 5 Nano) | Faster prompts (tiled expert + indexer kernels) and decode (draft-word list) | E-013 … E-015 | build-017 (built, not run live) | released |
 | [v0.0.1](#v001) | 2026-12-24 | Strata v0.2.41 (`b931c306`) | NemoChonk-Nano-95B-A7B (Mistral 5 Nano) | First release: 6-card P100 + V100 support for the nc engine | E-001 … E-012 | build-016 / profile-019 | rollback |
+
+---
+
+## v0.2.1
+
+*2026-12-25 · tag `manhattan-v0.2.1` · hotfix from `master` (`hotfix/v0.2.1`) · upstream base Strata v0.2.41 (`b931c306`)*
+
+**Problem (MEASURED, live, 2026-12-25 16:40):** a chat client sent 4 screenshots per turn; each turn spent 160–340 s
+"reading the prompt" while the GPUs sat idle and one CPU core ran at 100 %. Cause: the Pixtral vision encoder
+(`nc_mmproj.hpp`, upstream code, the same in v0.0.1) ran the patch embedding (6.7 G multiply-adds) and the patch merger
+(9 G) as double-precision loops on one CPU core, all elementwise steps on one core, copied every activation between host
+and card for every linear and attention head, re-read the weights for every image, and re-encoded every image on every
+turn. Same-session check with the operator's 2000 × 1397 screenshot: v0.2.0 88 s and v0.0.1 89 s to the first token
+(1 image); v0.2.0 > 300 s with 4 images.
+
+### Enhancements
+
+| ID | Change | Area | Files | Measured effect | Switch |
+|---|---|---|---|---|---|
+| E-021 | Fast image encoding: patch embedding + patch merger as fp32 GEMMs on the card; the encoder blocks with all activations resident on the card (RMSNorm / RoPE / SiLU / residual kernels, heads read in place); block weights read once (f32 host cache, ~1.6 GB); elementwise host steps on up to 16 threads; images not seen before are encoded at the same time, one card each (most free VRAM first); the last 16 encoded images are cached by content hash; per-image phase timers in the `[mmproj]` log line | images / TTFT | `nc_mmproj.hpp`, `nc_engine.cu`, `nc_engine.hpp`, `nc_main.cpp` | operator's screenshot (1540 × 1092 after resize, 2,183 vision tokens), HTTP server, temp 1.0: 1 new image TTFT **88 s → 15.8 s**; 4 new images **> 300 s → 22.7 s**; the same 4 images again **10.0 s**; encoder output rms identical (0.0619 vs 0.0619); answer still reads 「自由なお人どすなあ」 (Kyoto dialect) | — |
+
+Unit tests PASS on P100 and V100. Text decode / prefill code is unchanged from v0.2.0.
+
+### Known limits
+
+Prefix reuse still stops at the first image of a conversation (upstream rule), so the text after the images is read
+again on each turn; one new image still costs ~12.5 s of GPU time on a P100 (fp32 attention over ~8,600 patches).
+Next ideas: reuse across identical images (content hash), opt-in lower image size cap.
 
 ---
 
