@@ -16,6 +16,7 @@
 #include <string>
 #include <chrono>
 #include <thread>
+#include <unordered_map>
 #include <vector>
 
 #if defined(NC_MMPROJ_STB_IMPL) && !defined(STB_IMAGE_IMPLEMENTATION)
@@ -68,6 +69,48 @@ __global__ void k_mmproj_softmax_rows(float* __restrict__ scores, int N, float s
     __syncthreads();
     const float inv_sum = 1.0f / fmaxf(s_red[0], 1e-12f);
     for (int j = threadIdx.x; j < N; j += blockDim.x) r[j] *= inv_sum;
+}
+
+// FIX-01 (lead patch 2026-12-25): the encoder blocks run with the activations resident on the vision card.
+__global__ void k_mm_rmsnorm(const float* __restrict__ x, const float* __restrict__ w, float* __restrict__ y, int H, float eps) {
+    const float* xr = x + (int64_t)blockIdx.x * H;
+    float* yr = y + (int64_t)blockIdx.x * H;
+    double ss = 0.0;
+    for (int c = threadIdx.x; c < H; c += blockDim.x) ss += (double)xr[c] * xr[c];
+    __shared__ double s_red[32];
+    for (int off = 16; off > 0; off >>= 1) ss += __shfl_xor_sync(0xFFFFFFFFu, ss, off);
+    if ((threadIdx.x & 31) == 0) s_red[threadIdx.x >> 5] = ss;
+    __syncthreads();
+    if (threadIdx.x < 32) {
+        double v = (threadIdx.x < (blockDim.x >> 5)) ? s_red[threadIdx.x] : 0.0;
+        for (int off = 16; off > 0; off >>= 1) v += __shfl_xor_sync(0xFFFFFFFFu, v, off);
+        if (threadIdx.x == 0) s_red[0] = v;
+    }
+    __syncthreads();
+    const float inv = 1.0f / sqrtf((float)(s_red[0] / H) + eps);
+    for (int c = threadIdx.x; c < H; c += blockDim.x) yr[c] = xr[c] * inv * w[c];
+}
+// 2D RoPE in place on [N, n_heads * hd]: one block per token, one thread per (head, pair) — the host apply_2d_rope math
+__global__ void k_mm_rope(float* __restrict__ t, const float* __restrict__ rc, const float* __restrict__ rs, int n_heads, int hd) {
+    const int tok = blockIdx.x, half = hd / 2;
+    const float* c = rc + (int64_t)tok * hd;
+    const float* s = rs + (int64_t)tok * hd;
+    for (int idx = threadIdx.x; idx < n_heads * half; idx += blockDim.x) {
+        const int h = idx / half, i = idx % half;
+        float* v = t + ((int64_t)tok * n_heads + h) * hd;
+        const float x0 = v[2 * i], x1 = v[2 * i + 1];
+        v[2 * i]     = x0 * c[2 * i] - x1 * s[2 * i];
+        v[2 * i + 1] = x0 * s[2 * i] + x1 * c[2 * i];
+    }
+}
+__global__ void k_mm_add(float* __restrict__ x, const float* __restrict__ y, int64_t n) {
+    for (int64_t i = (int64_t)blockIdx.x * blockDim.x + threadIdx.x; i < n; i += (int64_t)gridDim.x * blockDim.x) x[i] += y[i];
+}
+__global__ void k_mm_silu_mul(float* __restrict__ g, const float* __restrict__ u, int64_t n) {
+    for (int64_t i = (int64_t)blockIdx.x * blockDim.x + threadIdx.x; i < n; i += (int64_t)gridDim.x * blockDim.x) {
+        const float v = g[i];
+        g[i] = (v / (1.0f + expf(-v))) * u[i];
+    }
 }
 #endif
 
@@ -180,6 +223,7 @@ public:
         img_break_.clear();
         ln1_.clear();
         ln2_.clear();
+        wcache_.clear();
     }
 
     bool encode_image_file(const std::string& path, std::vector<uint16_t>& out_bf16,
@@ -374,11 +418,11 @@ public:
         };
         auto gpu_linear = [&](const std::string& tname, const std::vector<float>& in, int rows, int in_d, int out_d,
                               std::vector<float>& out) -> bool {
-            std::vector<float> wf;
             const auto tr = now();
-            if (!gguf_.read_tensor_f32(tname, wf, err)) return false;
+            const std::vector<float>* wf = cached_f32(tname, err);
             tm[1] += since(tr);
-            return gpu_linear_w(wf.data(), wf.size(), tname.c_str(), in, rows, in_d, out_d, out, false);
+            if (!wf) return false;
+            return gpu_linear_w(wf->data(), wf->size(), tname.c_str(), in, rows, in_d, out_d, out, false);
         };
 
         // Patch embedding conv2d as one GEMM: im2col [N, 3*ps*ps] (weight order c, ky, kx) x patch_embd^T -> [N, H]
@@ -403,8 +447,88 @@ public:
         }
         rmsnorm_inplace(x.data(), pre_ln_.data(), N, H, cfg_.norm_eps);
 
-        std::vector<float> hnorm((size_t)N * H), q, k, v, attn_out((size_t)N * H), proj, gate, up, ff_in((size_t)N * F), ff_out;
         bool ok = true;
+#ifdef __CUDACC__
+        // FIX-01: the 24 encoder blocks with x, q, k, v, attention and FFN activations resident on the vision card; only
+        // the weights (cached f32 on the host) go up. Same math as the host path below (cuBLAS fp32, same RoPE / softmax /
+        // SiLU formulas); norms accumulate in double as before. Buffers: d_qh/d_kh/d_vh/d_oh = q/k/v/attn [N, H] (heads
+        // read in place with leading dimension H), d_a/d_b = gate/up [N, F].
+        if (!use_bf16_tc) {
+            float *d_x = nullptr, *d_h = nullptr, *d_rc = nullptr, *d_rs = nullptr, *d_ln = nullptr;
+            const bool okm = cudaMalloc(&d_x, (size_t)N * H * 4) == cudaSuccess && cudaMalloc(&d_h, (size_t)N * H * 4) == cudaSuccess &&
+                             cudaMalloc(&d_rc, (size_t)N * hd * 4) == cudaSuccess && cudaMalloc(&d_rs, (size_t)N * hd * 4) == cudaSuccess &&
+                             cudaMalloc(&d_ln, (size_t)H * 4) == cudaSuccess;
+            if (okm) {
+                cudaMemcpy(d_x, x.data(), (size_t)N * H * 4, cudaMemcpyHostToDevice);
+                cudaMemcpy(d_rc, rope_cos.data(), (size_t)N * hd * 4, cudaMemcpyHostToDevice);
+                cudaMemcpy(d_rs, rope_sin.data(), (size_t)N * hd * 4, cudaMemcpyHostToDevice);
+                float* d_q = d_qh; float* d_k = d_kh; float* d_v = d_vh; float* d_at = d_oh;
+                float* d_g = static_cast<float*>(d_a); float* d_u = static_cast<float*>(d_b);
+                const float one = 1.0f, zero = 0.0f;
+                auto dev_linear = [&](const std::string& tname, const float* d_in, int rows, int in_d, int out_d, float* d_out) -> bool {
+                    const auto tr = now();
+                    const std::vector<float>* wf = cached_f32(tname, err);
+                    tm[1] += since(tr);
+                    if (!wf) return false;
+                    if (wf->size() != (size_t)out_d * in_d) { err = "mmproj linear dim mismatch for " + tname; return false; }
+                    const auto tu = now();
+                    cudaMemcpy(d_w, wf->data(), wf->size() * 4, cudaMemcpyHostToDevice);
+                    tm[2] += since(tu);
+                    const auto tg = now();
+                    const cublasStatus_t st = cublasGemmEx(cublas, CUBLAS_OP_T, CUBLAS_OP_N, out_d, rows, in_d, &one,
+                                                           d_w, CUDA_R_32F, in_d, d_in, CUDA_R_32F, in_d, &zero,
+                                                           d_out, CUDA_R_32F, out_d, CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT);
+                    tm[3] += since(tg);
+                    if (st != CUBLAS_STATUS_SUCCESS) { err = "mmproj cublasGemmEx(F32) failed"; return false; }
+                    return true;
+                };
+                const int ew_grid = 1024;
+                const float inv_sqrt_d = 1.0f / std::sqrt((float)hd);
+                for (int bi = 0; bi < cfg_.block_count && ok; ++bi) {
+                    const std::string bp = "v.blk." + std::to_string(bi);
+                    cudaMemcpy(d_ln, ln1_[(size_t)bi].data(), (size_t)H * 4, cudaMemcpyHostToDevice);
+                    k_mm_rmsnorm<<<N, 256>>>(d_x, d_ln, d_h, H, cfg_.norm_eps);
+                    ok = dev_linear(bp + ".attn_q.weight", d_h, N, H, H, d_q) && dev_linear(bp + ".attn_k.weight", d_h, N, H, H, d_k) &&
+                         dev_linear(bp + ".attn_v.weight", d_h, N, H, H, d_v);
+                    if (!ok) break;
+                    k_mm_rope<<<N, 256>>>(d_q, d_rc, d_rs, n_heads, hd);
+                    k_mm_rope<<<N, 256>>>(d_k, d_rc, d_rs, n_heads, hd);
+                    const auto ta = now();
+                    for (int h = 0; h < n_heads; ++h) {
+                        cublasGemmEx(cublas, CUBLAS_OP_T, CUBLAS_OP_N, N, N, hd, &one,
+                                     d_k + (size_t)h * hd, CUDA_R_32F, H, d_q + (size_t)h * hd, CUDA_R_32F, H, &zero,
+                                     d_scores, CUDA_R_32F, N, CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT);
+                        k_mmproj_softmax_rows<<<N, 256>>>(d_scores, N, inv_sqrt_d);
+                        cublasGemmEx(cublas, CUBLAS_OP_N, CUBLAS_OP_N, hd, N, N, &one,
+                                     d_v + (size_t)h * hd, CUDA_R_32F, H, d_scores, CUDA_R_32F, N, &zero,
+                                     d_at + (size_t)h * hd, CUDA_R_32F, H, CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT);
+                    }
+                    tm[4] += since(ta);
+                    if (!(ok = dev_linear(bp + ".attn_out.weight", d_at, N, H, H, d_h))) break;
+                    k_mm_add<<<ew_grid, 256>>>(d_x, d_h, (int64_t)N * H);
+                    cudaMemcpy(d_ln, ln2_[(size_t)bi].data(), (size_t)H * 4, cudaMemcpyHostToDevice);
+                    k_mm_rmsnorm<<<N, 256>>>(d_x, d_ln, d_h, H, cfg_.norm_eps);
+                    ok = dev_linear(bp + ".ffn_gate.weight", d_h, N, H, F, d_g) && dev_linear(bp + ".ffn_up.weight", d_h, N, H, F, d_u);
+                    if (!ok) break;
+                    k_mm_silu_mul<<<ew_grid, 256>>>(d_g, d_u, (int64_t)N * F);
+                    if (!(ok = dev_linear(bp + ".ffn_down.weight", d_g, N, F, H, d_h))) break;
+                    k_mm_add<<<ew_grid, 256>>>(d_x, d_h, (int64_t)N * H);
+                }
+                const auto td = now();
+                cudaMemcpy(x.data(), d_x, (size_t)N * H * 4, cudaMemcpyDeviceToHost);   // syncs the whole block loop
+                tm[4] += since(td);   // GPU time of the blocks shows up in the first synchronising copy
+                if (cudaGetLastError() != cudaSuccess && ok) { err = "mmproj device block loop failed"; ok = false; }
+            }
+            if (d_x) cudaFree(d_x);
+            if (d_h) cudaFree(d_h);
+            if (d_rc) cudaFree(d_rc);
+            if (d_rs) cudaFree(d_rs);
+            if (d_ln) cudaFree(d_ln);
+            if (!okm) { err = "mmproj device buffers alloc failed"; ok = false; }
+        } else
+#endif
+        {
+        std::vector<float> hnorm((size_t)N * H), q, k, v, attn_out((size_t)N * H), proj, gate, up, ff_in((size_t)N * F), ff_out;
         for (int bi = 0; bi < cfg_.block_count && ok; ++bi) {
             const std::string bp = "v.blk." + std::to_string(bi);
             std::memcpy(hnorm.data(), x.data(), (size_t)N * H * sizeof(float));
@@ -486,6 +610,8 @@ public:
             });
             if (!gpu_linear(bp + ".ffn_down.weight", ff_in, N, F, H, ff_out)) { ok = false; break; }
             par_for(x.size(), [&](size_t i) { x[i] += ff_out[i]; });
+        }
+
         }
 
         if (ok) {
@@ -661,6 +787,16 @@ private:
         }
         return out;
     }
+
+    // FIX-01: f32 copies of the block weights, read from the GGUF once (about 1.6 GB host RAM for the Pixtral tower)
+    const std::vector<float>* cached_f32(const std::string& name, std::string& err) const {
+        auto it = wcache_.find(name);
+        if (it != wcache_.end()) return &it->second;
+        std::vector<float> w;
+        if (!gguf_.read_tensor_f32(name, w, err)) return nullptr;
+        return &(wcache_[name] = std::move(w));
+    }
+    mutable std::unordered_map<std::string, std::vector<float>> wcache_;
 
     bool loaded_ = false;
     int cuda_dev_ = 0;
