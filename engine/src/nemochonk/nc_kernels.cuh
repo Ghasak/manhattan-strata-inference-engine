@@ -275,6 +275,12 @@ void nc_dsa_indexer_topk(const __nv_bfloat16* q_idx, const __nv_bfloat16* w_idx,
                          bool use_tc = false, bool scores_only = false,  // nc-fastmtp: scores_only leaves the selection to the caller
                          bool allow_tile = true);  // I-001: tiled fp32 prefill scorer when !use_tc && T >= 16 (STRATA_NC_DSA_TILE=0: off)
 
+// I-016: prefill sparse MQA attention, 16 keys a tile (STRATA_NC_MQA_LPK=0 = the old one-key-at-a-time kernel).
+bool nc_mqa_lpk_enabled();
+// Test hook: sparse prefill attention (BF16 KV, 256 dims) with the I-016 kernel (lpk) or the old mqa16 kernel.
+void nc_mqa_sparse_prefill_test(const __nv_bfloat16* q, const __nv_bfloat16* k_cache, const __nv_bfloat16* v_cache,
+                                const int32_t* sparse_idx, int topk, __nv_bfloat16* out, int T, int n_heads, bool lpk,
+                                cudaStream_t stream);
 void nc_mqa_attention(const __nv_bfloat16* q,
                       const void* k_cache, const void* v_cache,
                       const int32_t* sparse_idx, int topk,
