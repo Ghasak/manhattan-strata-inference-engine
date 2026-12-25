@@ -15,6 +15,7 @@
 #include <cstring>
 #include <string>
 #include <chrono>
+#include <mutex>
 #include <thread>
 #include <unordered_map>
 #include <vector>
@@ -186,6 +187,13 @@ public:
     ~NcMmprojEncoder() { unload(); }
 
     bool is_loaded() const { return loaded_; }
+    // Bytes of device memory one encode of an image with the longest edge at image_size needs (FIX-01 device choice).
+    size_t encode_vram_bytes() const {
+        const size_t ps = (size_t)cfg_.patch_size, n = (size_t)(cfg_.image_size / ps) * (size_t)(cfg_.image_size / ps);
+        const size_t H = (size_t)cfg_.hidden_size, F = (size_t)cfg_.ffn_size, P = (size_t)cfg_.projection_dim;
+        const size_t w = std::max(H, F) * std::max(H, std::max(F, P));
+        return 4 * (n * n + 8 * n * H + 2 * n * std::max(H, F) + w) + (64u << 20);
+    }
     const NcMmprojConfig& config() const { return cfg_; }
 
     bool load(const std::string& path, int cuda_dev, std::string& err) {
@@ -226,15 +234,17 @@ public:
         wcache_.clear();
     }
 
+    // dev = CUDA device ordinal to run on (-1 = the load device). Thread-safe: several images may be encoded at the
+    // same time on different devices (FIX-01).
     bool encode_image_file(const std::string& path, std::vector<uint16_t>& out_bf16,
-                           int& out_tokens, std::string& err) const {
+                           int& out_tokens, std::string& err, int dev = -1) const {
         int w = 0, h = 0, ch = 0;
         uint8_t* rgb = stbi_load(path.c_str(), &w, &h, &ch, 3);
         if (!rgb) {
             err = "failed to decode image file: " + path;
             return false;
         }
-        bool ok = encode_rgb(rgb, w, h, out_bf16, out_tokens, err);
+        bool ok = encode_rgb(rgb, w, h, out_bf16, out_tokens, err, dev);
         stbi_image_free(rgb);
         return ok;
     }
@@ -257,7 +267,8 @@ public:
     }
 
     bool encode_rgb(const uint8_t* rgb, int src_w, int src_h,
-                    std::vector<uint16_t>& out_bf16, int& out_tokens, std::string& err) const {
+                    std::vector<uint16_t>& out_bf16, int& out_tokens, std::string& err, int dev = -1) const {
+        const int run_dev = dev >= 0 ? dev : cuda_dev_;
         if (!loaded_) { err = "mmproj encoder not loaded"; return false; }
         if (!rgb || src_w <= 0 || src_h <= 0) { err = "invalid RGB image"; return false; }
         // FIX-01 phase timers (printed with the [mmproj] line): prep, read+convert weights, H2D, GEMM+D2H, attention, CPU
@@ -327,9 +338,9 @@ public:
         build_2d_rope(nh, nw, hd, cfg_.rope_freq_base, rope_cos.data(), rope_sin.data());
 
         // Set CUDA device and cuBLAS handle for fast linear projections (BF16-TC on sm_80+, FP32 on sm_75; 0 permanent VRAM)
-        cudaSetDevice(cuda_dev_);
+        cudaSetDevice(run_dev);
         int cc_major = 8;
-        cudaDeviceGetAttribute(&cc_major, cudaDevAttrComputeCapabilityMajor, cuda_dev_);
+        cudaDeviceGetAttribute(&cc_major, cudaDevAttrComputeCapabilityMajor, run_dev);
         const bool use_bf16_tc = (cc_major >= 8);
         cublasHandle_t cublas = nullptr;
         if (cublasCreate(&cublas) != CUBLAS_STATUS_SUCCESS) {
@@ -790,6 +801,7 @@ private:
 
     // FIX-01: f32 copies of the block weights, read from the GGUF once (about 1.6 GB host RAM for the Pixtral tower)
     const std::vector<float>* cached_f32(const std::string& name, std::string& err) const {
+        std::lock_guard<std::mutex> lk(wmu_);   // references into the map stay valid after later inserts
         auto it = wcache_.find(name);
         if (it != wcache_.end()) return &it->second;
         std::vector<float> w;
@@ -797,6 +809,7 @@ private:
         return &(wcache_[name] = std::move(w));
     }
     mutable std::unordered_map<std::string, std::vector<float>> wcache_;
+    mutable std::mutex wmu_;
 
     bool loaded_ = false;
     int cuda_dev_ = 0;
