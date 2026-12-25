@@ -1779,25 +1779,6 @@ __global__ void __launch_bounds__(256) k_q8t_reduce(const float* __restrict__ pa
     q8p_store(C, (int64_t)m * N + r, acc);
 }
 
-bool nc_q8t_enabled() {
-    static const bool on = [] {
-        const char* e = std::getenv("STRATA_NC_Q8T");
-        return !(e != nullptr && e[0] == '0');
-    }();
-    return on;
-}
-size_t nc_q8t_bytes(int N, int K) { return (size_t)N * (size_t)K + (size_t)N * (size_t)(K / 32) * 2u; }
-size_t nc_q8t_part_floats() { return (size_t)Q8T_NSPLIT * Q8T_MMAX * Q8T_NMAX; }
-bool nc_q8t_shape_ok(const NcLinearWeight& W) {
-    return W.qtype == NcQuantType::Q8_0 && W.raw != nullptr && W.N > 0 && W.N <= Q8T_NMAX && (W.N % Q8T_ROWS) == 0 &&
-           W.K % (128 * Q8T_NSPLIT) == 0;
-}
-void nc_q8t_build(const NcLinearWeight& W, uint8_t* dst, cudaStream_t stream) {
-    const int64_t n = (int64_t)W.N * (W.K / 32);
-    k_q8_0_to_colmajor<<<(unsigned)((n + 255) / 256), 256, 0, stream>>>(
-        W.raw, dst, reinterpret_cast<__half*>(dst + (size_t)W.N * (size_t)W.K), W.N, W.K);
-}
-
 template <typename OutT>
 static bool q8t_try(const NcLinearWeight& W, const __nv_bfloat16* X, OutT* C, int M, cudaStream_t stream) {
     if (W.q8t == nullptr || W.q8t_part == nullptr || M < 1 || M > Q8T_MMAX || !nc_q8t_enabled()) return false;
@@ -1948,6 +1929,27 @@ void launch_dequant_t(NcQuantType qt, const uint8_t* src, DstT* dst, int64_t tot
 }
 
 }  // namespace
+
+// I-038 public helpers (declared in nc_kernels.cuh)
+bool nc_q8t_enabled() {
+    static const bool on = [] {
+        const char* e = std::getenv("STRATA_NC_Q8T");
+        return !(e != nullptr && e[0] == '0');
+    }();
+    return on;
+}
+size_t nc_q8t_bytes(int N, int K) { return (size_t)N * (size_t)K + (size_t)N * (size_t)(K / 32) * 2u; }
+size_t nc_q8t_part_floats() { return (size_t)Q8T_NSPLIT * Q8T_MMAX * Q8T_NMAX; }
+bool nc_q8t_shape_ok(const NcLinearWeight& W) {
+    return W.qtype == NcQuantType::Q8_0 && W.raw != nullptr && W.N > 0 && W.N <= Q8T_NMAX && (W.N % Q8T_ROWS) == 0 &&
+           W.K % (128 * Q8T_NSPLIT) == 0;
+}
+void nc_q8t_build(const NcLinearWeight& W, uint8_t* dst, cudaStream_t stream) {
+    const int64_t n = (int64_t)W.N * (W.K / 32);
+    k_q8_0_to_colmajor<<<(unsigned)((n + 255) / 256), 256, 0, stream>>>(
+        W.raw, dst, reinterpret_cast<__half*>(dst + (size_t)W.N * (size_t)W.K), W.N, W.K);
+}
+
 
 // ============================================================================
 // Public Host Dispatch API
