@@ -14,6 +14,7 @@
 #include <cstdio>
 #include <cstring>
 #include <string>
+#include <thread>
 #include <vector>
 
 #if defined(NC_MMPROJ_STB_IMPL) && !defined(STB_IMAGE_IMPLEMENTATION)
@@ -244,7 +245,8 @@ public:
         const auto TX = taps(src_w, dst_w), TY = taps(src_h, dst_h);
 
         std::vector<float> img((size_t)3 * dst_h * dst_w);
-        for (int y = 0; y < dst_h; ++y) {
+        par_for((size_t)dst_h, [&](size_t yy) {
+            const int y = (int)yy;
             const Tap& ty = TY[(size_t)y];
             for (int x = 0; x < dst_w; ++x) {
                 const Tap& tx = TX[(size_t)x];
@@ -257,7 +259,7 @@ public:
                         (v / 255.0f - cfg_.image_mean[c]) / cfg_.image_std[c];
                 }
             }
-        }
+        });
 
         const int ps = cfg_.patch_size;
         const int nh = dst_h / ps;
@@ -267,28 +269,6 @@ public:
         const int F = cfg_.ffn_size;
         const int n_heads = cfg_.head_count;
         const int hd = H / n_heads;
-
-        // Patch embedding conv2d: [N, H]
-        std::vector<float> x((size_t)N * H, 0.0f);
-        const int patch_elems = 3 * ps * ps;
-        for (int py = 0; py < nh; ++py) {
-            for (int px = 0; px < nw; ++px) {
-                float* dst = x.data() + (size_t)(py * nw + px) * H;
-                for (int oc = 0; oc < H; ++oc) {
-                    const float* w_oc = patch_embd_.data() + (size_t)oc * patch_elems;
-                    double acc = 0.0;
-                    for (int c = 0; c < 3; ++c) {
-                        for (int ky = 0; ky < ps; ++ky) {
-                            const float* im_row = img.data() + ((size_t)c * dst_h + py * ps + ky) * dst_w + px * ps;
-                            const float* wk_row = w_oc + ((size_t)c * ps + ky) * ps;
-                            for (int kx = 0; kx < ps; ++kx) acc += (double)im_row[kx] * wk_row[kx];
-                        }
-                    }
-                    dst[oc] = (float)acc;
-                }
-            }
-        }
-        rmsnorm_inplace(x.data(), pre_ln_.data(), N, H, cfg_.norm_eps);
 
         // Precompute 2D RoPE cos/sin [N, hd]
         std::vector<float> rope_cos((size_t)N * hd), rope_sin((size_t)N * hd);
@@ -336,18 +316,19 @@ public:
             return false;
         }
 
-        auto gpu_linear = [&](const std::string& tname, const std::vector<float>& in, int rows, int in_d, int out_d,
-                              std::vector<float>& out) -> bool {
-            std::vector<float> wf;
-            if (!gguf_.read_tensor_f32(tname, wf, err)) return false;
-            if ((int)wf.size() != out_d * in_d) {
-                err = "mmproj linear dim mismatch for " + tname;
+        // FIX-01 (lead patch 2026-12-25): the linear core takes the weights by pointer, so the patch embedding and the
+        // patch merger (formerly double-precision loops on one CPU core: ~16 G multiply-adds for a 1540 x 1092 image)
+        // run on the GPU too; force_f32 keeps those two in fp32 on every card.
+        auto gpu_linear_w = [&](const float* wptr, size_t w_elems, const char* tname, const std::vector<float>& in,
+                                int rows, int in_d, int out_d, std::vector<float>& out, bool force_f32) -> bool {
+            if (w_elems != (size_t)out_d * (size_t)in_d) {
+                err = std::string("mmproj linear dim mismatch for ") + tname;
                 return false;
             }
             float alpha = 1.0f, beta = 0.0f;
-            if (use_bf16_tc) {
-                std::vector<uint16_t> wb(wf.size()), ab((size_t)rows * in_d), bb((size_t)rows * out_d);
-                for (size_t i = 0; i < wf.size(); ++i) wb[i] = nc_dq::f32_to_bf16_rn(wf[i]);
+            if (use_bf16_tc && !force_f32) {
+                std::vector<uint16_t> wb(w_elems), ab((size_t)rows * in_d), bb((size_t)rows * out_d);
+                for (size_t i = 0; i < w_elems; ++i) wb[i] = nc_dq::f32_to_bf16_rn(wptr[i]);
                 for (size_t i = 0; i < ab.size(); ++i) ab[i] = nc_dq::f32_to_bf16_rn(in[i]);
                 cudaMemcpy(d_w, wb.data(), wb.size() * 2, cudaMemcpyHostToDevice);
                 cudaMemcpy(d_a, ab.data(), ab.size() * 2, cudaMemcpyHostToDevice);
@@ -365,7 +346,7 @@ public:
                     std::memcpy(&out[i], &u, 4);
                 }
             } else {
-                cudaMemcpy(d_w, wf.data(), wf.size() * 4, cudaMemcpyHostToDevice);
+                cudaMemcpy(d_w, wptr, w_elems * 4, cudaMemcpyHostToDevice);
                 cudaMemcpy(d_a, in.data(), (size_t)rows * in_d * 4, cudaMemcpyHostToDevice);
                 cublasStatus_t st = cublasGemmEx(cublas, CUBLAS_OP_T, CUBLAS_OP_N,
                                                  out_d, rows, in_d, &alpha,
@@ -379,6 +360,34 @@ public:
             }
             return true;
         };
+        auto gpu_linear = [&](const std::string& tname, const std::vector<float>& in, int rows, int in_d, int out_d,
+                              std::vector<float>& out) -> bool {
+            std::vector<float> wf;
+            if (!gguf_.read_tensor_f32(tname, wf, err)) return false;
+            return gpu_linear_w(wf.data(), wf.size(), tname.c_str(), in, rows, in_d, out_d, out, false);
+        };
+
+        // Patch embedding conv2d as one GEMM: im2col [N, 3*ps*ps] (weight order c, ky, kx) x patch_embd^T -> [N, H]
+        const int patch_elems = 3 * ps * ps;
+        std::vector<float> x;
+        {
+            std::vector<float> cols((size_t)N * patch_elems);
+            par_for((size_t)N, [&](size_t pi) {
+                const int py = (int)pi / nw, px = (int)pi % nw;
+                float* dst = cols.data() + pi * patch_elems;
+                for (int c = 0; c < 3; ++c)
+                    for (int ky = 0; ky < ps; ++ky) {
+                        const float* im_row = img.data() + ((size_t)c * dst_h + py * ps + ky) * dst_w + px * ps;
+                        std::memcpy(dst + ((size_t)c * ps + ky) * ps, im_row, (size_t)ps * sizeof(float));
+                    }
+            });
+            if (!gpu_linear_w(patch_embd_.data(), patch_embd_.size(), "v.patch_embd.weight", cols, N, patch_elems, H, x, true)) {
+                cudaFree(d_w); cudaFree(d_a); cudaFree(d_b); cudaFree(d_qh); cudaFree(d_kh); cudaFree(d_vh); cudaFree(d_oh);
+                cudaFree(d_scores); cublasDestroy(cublas);
+                return false;
+            }
+        }
+        rmsnorm_inplace(x.data(), pre_ln_.data(), N, H, cfg_.norm_eps);
 
         std::vector<float> hnorm((size_t)N * H), q, k, v, attn_out((size_t)N * H), proj, gate, up, ff_in((size_t)N * F), ff_out;
         bool ok = true;
@@ -398,13 +407,13 @@ public:
             // Bidirectional multi-head attention on GPU (per-head cublasGemmEx + CUDA softmax)
             const float inv_sqrt_d = 1.0f / std::sqrt((float)hd);
             std::vector<float> qh((size_t)N * H), kh((size_t)N * H), vh((size_t)N * H), oh((size_t)N * H);
-            for (int h = 0; h < n_heads; ++h) {
-                for (int i = 0; i < N; ++i) {
+            par_for((size_t)N, [&](size_t i) {
+                for (int h = 0; h < n_heads; ++h) {
                     std::memcpy(&qh[((size_t)h * N + i) * hd], &q[((size_t)i * n_heads + h) * hd], (size_t)hd * sizeof(float));
                     std::memcpy(&kh[((size_t)h * N + i) * hd], &k[((size_t)i * n_heads + h) * hd], (size_t)hd * sizeof(float));
                     std::memcpy(&vh[((size_t)h * N + i) * hd], &v[((size_t)i * n_heads + h) * hd], (size_t)hd * sizeof(float));
                 }
-            }
+            });
             cudaMemcpy(d_qh, qh.data(), qh.size() * sizeof(float), cudaMemcpyHostToDevice);
             cudaMemcpy(d_kh, kh.data(), kh.size() * sizeof(float), cudaMemcpyHostToDevice);
             cudaMemcpy(d_vh, vh.data(), vh.size() * sizeof(float), cudaMemcpyHostToDevice);
@@ -441,14 +450,13 @@ public:
                              CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT);
             }
             cudaMemcpy(oh.data(), d_oh, oh.size() * sizeof(float), cudaMemcpyDeviceToHost);
-            for (int h = 0; h < n_heads; ++h) {
-                for (int i = 0; i < N; ++i) {
+            par_for((size_t)N, [&](size_t i) {
+                for (int h = 0; h < n_heads; ++h)
                     std::memcpy(&attn_out[((size_t)i * n_heads + h) * hd], &oh[((size_t)h * N + i) * hd], (size_t)hd * sizeof(float));
-                }
-            }
+            });
 
             if (!gpu_linear(bp + ".attn_out.weight", attn_out, N, H, H, proj)) { ok = false; break; }
-            for (size_t i = 0; i < x.size(); ++i) x[i] += proj[i];
+            par_for(x.size(), [&](size_t i) { x[i] += proj[i]; });
 
             std::memcpy(hnorm.data(), x.data(), (size_t)N * H * sizeof(float));
             rmsnorm_inplace(hnorm.data(), ln2_[(size_t)bi].data(), N, H, cfg_.norm_eps);
@@ -456,12 +464,12 @@ public:
             ok = gpu_linear(bp + ".ffn_gate.weight", hnorm, N, H, F, gate) &&
                  gpu_linear(bp + ".ffn_up.weight", hnorm, N, H, F, up);
             if (!ok) break;
-            for (size_t i = 0; i < ff_in.size(); ++i) {
-                float g = gate[i];
+            par_for(ff_in.size(), [&](size_t i) {
+                const float g = gate[i];
                 ff_in[i] = (g / (1.0f + std::exp(-g))) * up[i];
-            }
+            });
             if (!gpu_linear(bp + ".ffn_down.weight", ff_in, N, F, H, ff_out)) { ok = false; break; }
-            for (size_t i = 0; i < x.size(); ++i) x[i] += ff_out[i];
+            par_for(x.size(), [&](size_t i) { x[i] += ff_out[i]; });
         }
 
         if (ok) {
@@ -471,34 +479,29 @@ public:
             const int mw = nw / sm;
             const int M = mh * mw;
             const int merge_in_dim = sm * sm * H;
-            std::vector<float> merged((size_t)M * H, 0.0f);
-            for (int my = 0; my < mh; ++my) {
-                for (int mx = 0; mx < mw; ++mx) {
-                    float* dst = merged.data() + (size_t)(my * mw + mx) * H;
-                    std::vector<float> cat((size_t)merge_in_dim);
-                    for (int c = 0; c < H; ++c) {
-                        for (int dy = 0; dy < sm; ++dy) {
-                            for (int dx = 0; dx < sm; ++dx) {
-                                const float* src = x.data() + (size_t)((my * sm + dy) * nw + (mx * sm + dx)) * H;
-                                cat[(size_t)(c * sm * sm + dy * sm + dx)] = src[c];
-                            }
+            // Patch merger as one GEMM: gather [M, sm*sm*H] (order c, dy, dx as before) x mm_patch_merger^T -> [M, H]
+            std::vector<float> merged;
+            {
+                std::vector<float> cat((size_t)M * merge_in_dim);
+                par_for((size_t)M, [&](size_t mi) {
+                    const int my = (int)mi / mw, mx = (int)mi % mw;
+                    float* dst = cat.data() + mi * merge_in_dim;
+                    for (int dy = 0; dy < sm; ++dy)
+                        for (int dx = 0; dx < sm; ++dx) {
+                            const float* src = x.data() + (size_t)((my * sm + dy) * nw + (mx * sm + dx)) * H;
+                            for (int c = 0; c < H; ++c) dst[(size_t)(c * sm * sm + dy * sm + dx)] = src[c];
                         }
-                    }
-                    for (int o = 0; o < H; ++o) {
-                        const float* wrow = mm_patch_merger_.data() + (size_t)o * merge_in_dim;
-                        double acc = 0.0;
-                        for (int k_i = 0; k_i < merge_in_dim; ++k_i) acc += (double)cat[(size_t)k_i] * wrow[k_i];
-                        dst[o] = (float)acc;
-                    }
-                }
+                });
+                ok = gpu_linear_w(mm_patch_merger_.data(), mm_patch_merger_.size(), "mm.patch_merger.weight", cat, M,
+                                  merge_in_dim, H, merged, true);
             }
-
             std::vector<float> p1, p2;
-            ok = gpu_linear("mm.1.weight", merged, M, H, cfg_.projection_dim, p1);
+            if (ok) ok = gpu_linear("mm.1.weight", merged, M, H, cfg_.projection_dim, p1);
             if (ok) {
-                for (float& v_i : p1) {
-                    v_i = 0.5f * v_i * (1.0f + std::erff(v_i * 0.7071067811865475f));
-                }
+                par_for(p1.size(), [&](size_t i) {
+                    const float v_i = p1[i];
+                    p1[i] = 0.5f * v_i * (1.0f + std::erff(v_i * 0.7071067811865475f));
+                });
                 ok = gpu_linear("mm.2.weight", p1, M, cfg_.projection_dim, cfg_.projection_dim, p2);
             }
             if (ok) {
@@ -542,14 +545,29 @@ public:
     }
 
 private:
+    // FIX-01: run f(i) for i in [0, n) on up to 16 CPU threads (contiguous ranges; each i is independent).
+    template <typename F>
+    static void par_for(size_t n, F f) {
+        const unsigned hw = std::max(1u, std::min(16u, std::thread::hardware_concurrency()));
+        const size_t nt = std::min<size_t>(hw, std::max<size_t>(1, n / 4096));
+        if (nt <= 1) { for (size_t i = 0; i < n; ++i) f(i); return; }
+        std::vector<std::thread> th;
+        th.reserve(nt);
+        for (size_t t = 0; t < nt; ++t) {
+            const size_t a = n * t / nt, b = n * (t + 1) / nt;
+            th.emplace_back([a, b, &f]() { for (size_t i = a; i < b; ++i) f(i); });
+        }
+        for (auto& x : th) x.join();
+    }
+
     static void rmsnorm_inplace(float* x, const float* w, int rows, int dim, float eps) {
-        for (int r = 0; r < rows; ++r) {
-            float* row = x + (size_t)r * dim;
+        par_for((size_t)rows, [&](size_t r) {
+            float* row = x + r * dim;
             double ss = 0.0;
             for (int c = 0; c < dim; ++c) ss += (double)row[c] * row[c];
             float inv = 1.0f / std::sqrt((float)(ss / dim) + eps);
             for (int c = 0; c < dim; ++c) row[c] = row[c] * inv * w[c];
-        }
+        });
     }
 
     static void build_2d_rope(int nh, int nw, int hd, float base, float* out_cos, float* out_sin) {
@@ -584,7 +602,7 @@ private:
 
     static void apply_2d_rope(float* t, int N, int n_heads, int hd, const float* rcos, const float* rsin) {
         const int half = hd / 2;
-        for (int tok = 0; tok < N; ++tok) {
+        par_for((size_t)N, [&](size_t tok) {
             const float* c = rcos + (size_t)tok * hd;
             const float* s = rsin + (size_t)tok * hd;
             for (int h = 0; h < n_heads; ++h) {
@@ -596,7 +614,7 @@ private:
                     v[2 * i + 1] = x0 * s[2 * i] + x1 * c[2 * i];
                 }
             }
-        }
+        });
     }
 
     static std::vector<uint8_t> decode_base64(const char* s, size_t len) {

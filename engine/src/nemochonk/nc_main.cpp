@@ -436,11 +436,46 @@ int run_serve(NcEngine& eng, const NcEngineOpts& opts) {
                         stopped_prefill = true;
                         break;
                     }
-                    if (!eng.encode_image_file(image_paths[k], enc_imgs[k].bf16, enc_imgs[k].tokens, err)) {
+                    // FIX-01 (lead patch 2026-12-25): chat clients resend every image on every turn; keep the last 16
+                    // encoded images (key = FNV-1a 64 of the file bytes + size) so a repeated image is not re-encoded.
+                    struct ImgCacheEnt { uint64_t h = 0; size_t n = 0; std::vector<uint16_t> bf16; int tokens = 0; };
+                    static std::vector<ImgCacheEnt> img_cache;
+                    uint64_t ih = 1469598103934665603ULL; size_t isz = 0;
+                    {
+                        std::FILE* fp = std::fopen(image_paths[k].c_str(), "rb");
+                        if (fp) {
+                            unsigned char buf[65536];
+                            size_t got;
+                            while ((got = std::fread(buf, 1, sizeof(buf), fp)) > 0) {
+                                for (size_t bi = 0; bi < got; ++bi) { ih ^= buf[bi]; ih *= 1099511628211ULL; }
+                                isz += got;
+                            }
+                            std::fclose(fp);
+                        }
+                    }
+                    bool img_hit = false;
+                    for (size_t ci = 0; ci < img_cache.size() && isz > 0; ++ci) {
+                        if (img_cache[ci].h == ih && img_cache[ci].n == isz) {
+                            enc_imgs[k].bf16 = img_cache[ci].bf16;
+                            enc_imgs[k].tokens = img_cache[ci].tokens;
+                            ImgCacheEnt e = std::move(img_cache[ci]);
+                            img_cache.erase(img_cache.begin() + (long)ci);
+                            img_cache.push_back(std::move(e));   // most recent last
+                            img_hit = true;
+                            break;
+                        }
+                    }
+                    if (img_hit) {
+                        std::fprintf(stderr, "[mmproj] image %zu: cache hit (%d vision tokens)\n", k, enc_imgs[k].tokens);
+                    } else if (!eng.encode_image_file(image_paths[k], enc_imgs[k].bf16, enc_imgs[k].tokens, err)) {
                         std::printf("ERR %s\n", err.c_str());
                         std::fflush(stdout);
                         img_encode_err = true;
                         break;
+                    }
+                    if (!img_hit && isz > 0) {
+                        if (img_cache.size() >= 16) img_cache.erase(img_cache.begin());
+                        img_cache.push_back(ImgCacheEnt{ih, isz, enc_imgs[k].bf16, enc_imgs[k].tokens});
                     }
                     img_total_tokens += (size_t)enc_imgs[k].tokens + 1; // vision tokens + [IMG_END]
                 }
