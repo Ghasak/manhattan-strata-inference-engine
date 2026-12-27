@@ -9,8 +9,8 @@
 
 | | |
 |---|---|
-| **Current release** | [v0.3.1](docs/manhattan/RELEASES.md#v031) — 2026-12-28 (documents and build tool; the engine is [v0.3.0](docs/manhattan/RELEASES.md#v030), live) |
-| **Upstream base** | Strata v0.2.41 (`b931c306`) |
+| **Current release** | [v0.4.0](docs/manhattan/RELEASES.md#v040) — 2026-12-28 (upstream Strata v0.2.44 merged; live) |
+| **Upstream base** | Strata v0.2.44 (`464a7bde`), see the [sync log](docs/manhattan/UPSTREAM_SYNC.md) |
 | **Models** | Live: Qwen3.8-Flash-Next UD-IQ4_XS on the main `strata` engine (262,144 context, one writer + 20 parked chats in RAM). Rollback: NemoChonk-Nano-95B-A7B (Mistral 5 Nano), UD-Q4_K_XL GGUF + vision (`mmproj`) + MTP drafter on `strata-nemochonk` |
 | **Cards** | 4 × Tesla P100 (12 / 16 GB) + 2 × Tesla V100-16GB |
 | **Headline** | Flash-Next 98k-token prompt read at **2,610 tok/s**, first token **37.77 s** (v0.2.4: 1,684 tok/s, 58.50 s); 28.5k: **2,145 tok/s**, **13.36 s**; 758 tokens: **456 tok/s**, first token **1.68 s** (HTTP, temp 1.0 / top_p 0.95, shipped settings) |
@@ -91,8 +91,9 @@ The prompt-expert path on a P100, one layer (IQ3_XXS / Q5_0, 4,096 tokens):
 
 | Version | Date | Upstream base | Model | Headline | Enhancements | Status |
 |---|---|---|---|---|---|---|
+| [v0.4.0](docs/manhattan/RELEASES.md#v040) | 2026-12-28 | Strata v0.2.44 | Qwen3.8-Flash-Next UD-IQ4_XS + NemoChonk-Nano-95B-A7B | Upstream v0.2.42 to v0.2.44 merged, our changes kept; upstream sync tool and log | E-029, E-030 | **live** |
 | [v0.3.1](docs/manhattan/RELEASES.md#v031) | 2026-12-28 | Strata v0.2.41 | as v0.3.0 | Documents, speed figures, all-core builds; no engine change | — | released |
-| [v0.3.0](docs/manhattan/RELEASES.md#v030) | 2026-12-28 | Strata v0.2.41 | Qwen3.8-Flash-Next UD-IQ4_XS (main engine) + NemoChonk-Nano-95B-A7B | Flash-Next prompts on P100: FP32 / FP16 expert tiles, Q5_0 and Q6_K decode kernels; one build with both engines | E-024 … E-028 | live |
+| [v0.3.0](docs/manhattan/RELEASES.md#v030) | 2026-12-28 | Strata v0.2.41 | Qwen3.8-Flash-Next UD-IQ4_XS (main engine) + NemoChonk-Nano-95B-A7B | Flash-Next prompts on P100: FP32 / FP16 expert tiles, Q5_0 and Q6_K decode kernels; one build with both engines | E-024 … E-028 | rollback |
 | [v0.2.4](docs/manhattan/RELEASES.md#v024) | 2026-12-25 | Strata v0.2.41 | NemoChonk-Nano-95B-A7B | Copy (lookup) drafts behind a measured cost gate | E-023 | rollback |
 | [v0.2.3](docs/manhattan/RELEASES.md#v023) | 2026-12-25 | Strata v0.2.41 | NemoChonk-Nano-95B-A7B | Hotfix: image chats use whole-segment pipelined prefill; 1M context | E-022 | superseded |
 | [v0.2.1](docs/manhattan/RELEASES.md#v021) | 2026-12-25 | Strata v0.2.41 | NemoChonk-Nano-95B-A7B | Hotfix: fast image encoding | E-021 | superseded |
@@ -201,6 +202,7 @@ GitHub. Rules: **[docs/manhattan/BRANCHING.md](docs/manhattan/BRANCHING.md)**.
 | [docs/manhattan/BRANCHING.md](docs/manhattan/BRANCHING.md) | git-flow rules and how they are enforced |
 | [docs/manhattan/ENGINE_METHOD.md](docs/manhattan/ENGINE_METHOD.md) | the engine working method: who writes code, tests, measuring rules, rig safety, release and ship steps, new-model checklist |
 | [docs/manhattan/MAINTAINING.md](docs/manhattan/MAINTAINING.md) | workflow, taking in upstream releases, gates before a build goes live, rig lessons |
+| [docs/manhattan/UPSTREAM_SYNC.md](docs/manhattan/UPSTREAM_SYNC.md) | log of every upstream Strata release taken in, and the tool that does it (`tools/manhattan/upstream-sync.sh`) |
 | [docs/manhattan/README.md](docs/manhattan/README.md) | rig, build, run flags, new flags and kill switches, results, limits |
 | [docs/manhattan/design/](docs/manhattan/design/) | design notes of the pipelined prefill and the fast decode |
 | [tools/manhattan/](tools/manhattan/) | `build-all.sh` / `build-nc.sh` (build), `rig/dm-model` (switch the served model), `figures/make_figures.py` (these figures) |
