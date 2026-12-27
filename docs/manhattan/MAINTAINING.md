@@ -39,16 +39,17 @@ Never commit private data: host names, IP addresses, gateway URLs, keys, e-mail 
 
 ## 3. Taking in a new upstream release (a feature)
 
+Use the tool; steps, rules and the log of every sync are in **[UPSTREAM_SYNC.md](UPSTREAM_SYNC.md)**:
+
 ```sh
-git fetch upstream --tags
-git push origin upstream/main:upstream-main                 # refresh the mirror
-git checkout -b feature/upstream-v0.2.XX develop
-git merge --no-ff v0.2.XX                                     # the new upstream tag; resolve conflicts file by file
-#   README.md: keep ours; copy upstream's new README into README.upstream.md (keep its first quote line)
-#   engine/src/nemochonk/*, terminal/serve/*: keep both sides' intent; re-run the gates
-tools/manhattan/build-all.sh /tmp/try-0.2.XX                  # then the gates in §4 on the rig
-git push -u origin feature/upstream-v0.2.XX && gh pr create --base develop
+tools/manhattan/upstream-sync.sh check      # what is new, what would conflict (changes no file)
+tools/manhattan/upstream-sync.sh start      # feature branch + merge of the newest upstream tag
+#   resolve the listed files, then: git add -u && git commit
+tools/manhattan/upstream-sync.sh verify     # nothing of ours was lost
+tools/manhattan/upstream-sync.sh log        # the log entry; replace each TODO
 ```
+
+Then build with `build-all.sh`, run the gates in §4 and open the pull request to `develop`.
 
 Before merging, check whether upstream already fixed something one of our commits fixes (then keep upstream's version).
 An upstream move is at least a MINOR release; record the new base in [RELEASES.md](RELEASES.md).
