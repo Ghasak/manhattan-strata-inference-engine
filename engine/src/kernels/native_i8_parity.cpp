@@ -320,7 +320,7 @@ void check(int gu, int dt, int64_t H, int64_t FF, cudaStream_t s, std::mt19937& 
     double worst = 0;
     // (tile code, shared-memory limit to pretend: 0 = the device's own).  Tile code 8 is variant B (128 entries); with a 48 KB limit (a Pascal card) the
     // call must fall to a tile that fits, or the format is unsupported there (then the pass is skipped).
-    for (const auto& tl : std::vector<std::pair<int, int>>{{2, 0}, {3, 0}, {4, 0}, {8, 0}, {8, 49152}, {4, 49152}}) {
+    for (const auto& tl : std::vector<std::pair<int, int>>{{2, 0}, {3, 0}, {4, 0}, {8, 0}, {8, 49152}, {4, 49152}, {7, 0}}) {
         const int tm = tl.first;
 #ifdef _WIN32
         _putenv_s("STRATA_I8_TM", std::to_string(tm).c_str());
