@@ -4750,7 +4750,45 @@ __global__ void __launch_bounds__(NT) resident_plan_pcie_kernel(
         }
     }
 }
+
+// STRATA_VERIFY_ECAP (opt-in, changes the output): a verify window names at most `cap` experts' worth of picks.  Token 0 keeps its k picks, the drafts after it the
+// (cap - k) heaviest of theirs (weight descending, index ascending); a dropped pick joins a kept expert's group with weight 0, round robin, at most n / k rows an expert.
+// Adapted from jmnargi/Strata-V100 (MIT, Copyright (c) 2026 Niko1221 and the Strata contributors; fork changes by Jonathan Nargi and contributors), ecap_redirect_kernel.
+__global__ void verify_ecap_kernel(int32_t* __restrict__ ids, float* __restrict__ w, int n, int k, int cap) {
+    int32_t keep[kResidentPlanNarrow];
+    int rows[kResidentPlanNarrow];
+    bool kept[kResidentPlanNarrow];
+    int nk = 0;
+    const auto add = [&](int j) {   // pick j stays as routed
+        kept[j] = true;
+        int c = 0;
+        while (c < nk && keep[c] != ids[j]) ++c;
+        if (c == nk) { keep[nk] = ids[j]; rows[nk++] = 0; }
+        ++rows[c];
+    };
+    for (int j = 0; j < n; ++j) kept[j] = false;
+    for (int j = 0; j < k; ++j) add(j);
+    for (int left = cap - k; left > 0; --left) {
+        int best = -1;
+        for (int j = k; j < n; ++j)
+            if (!kept[j] && (best < 0 || w[j] > w[best])) best = j;
+        if (best < 0) return;   // nothing to drop
+        add(best);
+    }
+    for (int j = k, c = 0; j < n; ++j) {
+        if (kept[j]) continue;
+        w[j] = 0.0f;
+        for (int q = 0; q < nk; ++q, c = (c + 1) % nk)
+            if (rows[c] < n / k) { ids[j] = keep[c]; ++rows[c]; c = (c + 1) % nk; break; }   // (no room: its own expert, weight 0)
+    }
+}
 }  // namespace
+
+void verify_ecap(int32_t* ids, float* w, int n, int k, int cap, void* stream) {
+    if (k <= 0 || n <= k || cap <= k || cap >= n || n > kResidentPlanNarrow) return;
+    verify_ecap_kernel<<<1, 1, 0, (cudaStream_t) stream>>>(ids, w, n, k, cap);
+    check("verify_ecap");
+}
 
 #if defined(STRATA_Q4_OPT) && defined(__HIPCC__) && !defined(STRATA_HIP_GFX906)
 // wave32 HIP cards that q4_opt_enabled() switches on (STRATA_RDNA23, the Strix Halo, STRATA_XTX_Q4, STRATA_Q4_ARCH), except the R9700, which has

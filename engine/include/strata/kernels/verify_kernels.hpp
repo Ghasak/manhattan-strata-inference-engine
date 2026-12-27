@@ -201,6 +201,9 @@ void gpu_noop(void* stream);
 void copy_rows_strided(float* dst, const float* src, int64_t rows, int64_t w, int64_t src_w, void* stream);
 
 // ---- perf-review E-6: a layer whose routed experts are all in VRAM needs nothing from the host
+/// STRATA_VERIFY_ECAP (opt-in, changes the output): cap a verify window's picks (ids, w: n = tokens x k) in place - token 0 keeps its k, the drafts the (cap - k) heaviest;
+/// a dropped pick joins a kept expert with weight 0.  Nothing where cap <= k or cap >= n.
+void verify_ecap(int32_t* ids, float* w, int n, int k, int cap, void* stream);
 /// One group's plan, built on the device when every routed expert of its n*k entries is resident: the host pool's
 /// layout (counts | start | dst | tok | pad | ptr | ptr2 | start2, `capx` entries) and order (distinct experts in
 /// routing order, their entries ascending), no PCIe groups.  *skip = ring when it did, else 0.

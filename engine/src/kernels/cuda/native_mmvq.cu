@@ -5849,6 +5849,12 @@ void native_q4_k_f32(const void* weights, const float* x, void* scratch_q8_1,
 }
 
 #include "q6k_tc_exact.cuh"
+#if !defined(__HIPCC__) && defined(STRATA_EXPERIMENTAL_SM60)
+#define STRATA_Q6_P100_BUILT 1
+namespace {
+#include "q6k_p100.cuh"
+}
+#endif
 
 void native_q6_k_mmvq(const void* weights, const void* x_q8_1, float* y,
                       int n_in, int n_out, int ncols, void* stream) {
@@ -5864,6 +5870,9 @@ void native_q6_k_mmvq(const void* weights, const void* x_q8_1, float* y,
     validate_stream(stream);
     if (q6k_tc_exact_launch(weights, x_q8_1, y, n_in, n_out, ncols, stream)) return;   // STRATA_Q6K_TC_EXACT=1|2 (0-ULP)
     if (rdna_q6k_mmvq(weights, x_q8_1, y, n_in, n_out, ncols, stream)) { launch_check(); return; }
+#if defined(STRATA_Q6_P100_BUILT)
+    if (q6p100::launch(weights, x_q8_1, y, n_in, n_out, ncols, stream)) { launch_check(); return; }
+#endif
     STRATA_WAVE_MMVQ(Q6KTraits)
     if (ncols > 1) {
         launch_multi<Q6KTraits>(weights, x_q8_1, y, n_in, n_out, ncols, stream);
@@ -6970,6 +6979,9 @@ void native_mmvq_il(int ggml_type, const void* weights, const void* x_q8_1, cons
         strata::dispatch::kernel(strata::dispatch::kDense, 19, ggml_type, n_in, n_out, ncols);
         return;
     }
+#if defined(STRATA_Q6_P100_BUILT)
+    if (ggml_type == 14 && q6p100::launch(weights, x_q8_1, y, n_in, n_out, ncols, stream)) { launch_check(); return; }
+#endif
     if (ggml_type == 13 && q45_packed_mmvq_dispatch<true>(weights, x_q8_1, x_il, y, n_in, n_out, ncols, stream)) {
         strata::dispatch::kernel(strata::dispatch::kDense, 19, ggml_type, n_in, n_out, ncols);
         return;
