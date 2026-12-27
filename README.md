@@ -9,7 +9,7 @@
 
 | | |
 |---|---|
-| **Current release** | [v0.3.0](docs/manhattan/RELEASES.md#v030) — 2026-12-28 |
+| **Current release** | [v0.3.1](docs/manhattan/RELEASES.md#v031) — 2026-12-28 (documents and build tool; the engine is [v0.3.0](docs/manhattan/RELEASES.md#v030), live) |
 | **Upstream base** | Strata v0.2.41 (`b931c306`) |
 | **Models** | Live: Qwen3.8-Flash-Next UD-IQ4_XS on the main `strata` engine (262,144 context, one writer + 20 parked chats in RAM). Rollback: NemoChonk-Nano-95B-A7B (Mistral 5 Nano), UD-Q4_K_XL GGUF + vision (`mmproj`) + MTP drafter on `strata-nemochonk` |
 | **Cards** | 4 × Tesla P100 (12 / 16 GB) + 2 × Tesla V100-16GB |
@@ -91,6 +91,7 @@ The prompt-expert path on a P100, one layer (IQ3_XXS / Q5_0, 4,096 tokens):
 
 | Version | Date | Upstream base | Model | Headline | Enhancements | Status |
 |---|---|---|---|---|---|---|
+| [v0.3.1](docs/manhattan/RELEASES.md#v031) | 2026-12-28 | Strata v0.2.41 | as v0.3.0 | Documents, speed figures, all-core builds; no engine change | — | released |
 | [v0.3.0](docs/manhattan/RELEASES.md#v030) | 2026-12-28 | Strata v0.2.41 | Qwen3.8-Flash-Next UD-IQ4_XS (main engine) + NemoChonk-Nano-95B-A7B | Flash-Next prompts on P100: FP32 / FP16 expert tiles, Q5_0 and Q6_K decode kernels; one build with both engines | E-024 … E-028 | live |
 | [v0.2.4](docs/manhattan/RELEASES.md#v024) | 2026-12-25 | Strata v0.2.41 | NemoChonk-Nano-95B-A7B | Copy (lookup) drafts behind a measured cost gate | E-023 | rollback |
 | [v0.2.3](docs/manhattan/RELEASES.md#v023) | 2026-12-25 | Strata v0.2.41 | NemoChonk-Nano-95B-A7B | Hotfix: image chats use whole-segment pipelined prefill; 1M context | E-022 | superseded |
