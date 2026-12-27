@@ -8752,6 +8752,18 @@ I8Volta i8_volta() {
     return per[dev];
 #endif
 }
+// The P100 form (tile code 6, i8p_pascal.cuh): on a compute capability 6.0 card unless STRATA_I8_P100=0
+bool i8_p100_on() {
+#if defined(__HIPCC__)
+    return false;
+#else
+    static const bool want = strata::kernels::i8_switch_parse(std::getenv("STRATA_I8_P100")) != 0;
+    int dev = 0, major = 0, minor = 0;
+    return want && cudaGetDevice(&dev) == cudaSuccess &&
+           cudaDeviceGetAttribute(&major, cudaDevAttrComputeCapabilityMajor, dev) == cudaSuccess &&
+           cudaDeviceGetAttribute(&minor, cudaDevAttrComputeCapabilityMinor, dev) == cudaSuccess && major == 6 && minor == 0;
+#endif
+}
 }  // namespace
 
 void native_grouped_set_v1(bool v1) { g_grouped_v1 = v1; }
@@ -8784,6 +8796,7 @@ void native_expert_i8_set_mmq_free() noexcept { g_i8_mmq_free.store(true, std::m
 // card and a HIP card: false (no size limit).
 bool native_expert_i8_floor_gated() noexcept {
     if (i8_switch_raw() != -1 || !g_i8_mmq_free.load(std::memory_order_relaxed)) return false;   // before any device query
+    if (i8_p100_on()) return false;   // the rule was measured on the emulated dp4a kernels; the P100 form beats the FP16 path
 #if !defined(__HIPCC__)
     int dev = 0, major = 0, minor = 0;
     if (cudaGetDevice(&dev) != cudaSuccess) return false;
@@ -8888,13 +8901,17 @@ void native_expert_i8(const NativeExpertLayout& L, const unsigned long long* grp
     // tile 5: the Volta tensor-core form (i8h_volta.cuh; bit-identical output), on a compute capability 7.0 card for the formats it covers
 #if defined(__HIPCC__)
     const bool h_ok = false;   // (i8h_volta.cuh is CUDA only: i8_volta() is off on HIP)
+    const bool p_ok = false;
 #else
-    const bool h_ok = vo.on && i8h_type(L.gu_type) && i8h_type(L.d_type) && L.n_ff % 32 == 0 && L.n_embd % 64 == 0;
+    const bool hp_types = i8h_type(L.gu_type) && i8h_type(L.d_type) && L.n_ff % 32 == 0 && L.n_embd % 64 == 0;
+    const bool h_ok = vo.on && hp_types;
+    const bool p_ok = hp_types && i8_p100_on();   // tile 6: the P100 form (i8p_pascal.cuh; bit-identical output)
 #endif
-    if (tm == 5 && !h_ok) tm = 4;
+    if ((tm == 5 && !h_ok) || (tm == 6 && !p_ok)) tm = 4;
+    if (p_ok && !tm_set && avg >= kI8pMinAvg) tm = 6;
     const bool rdna23_t8 = strata::core::rdna23_active() && b_ok &&
                            i8_smem_bytes(L.gu_type, L.d_type, 8) <= i8_smem_limit();
-    if (tm != 5) tm = tm <= 2 ? 2 : tm == 3 ? 3 : tm >= 8 && b_ok && ((i8_tile8_type(L.gu_type) && i8_tile8_type(L.d_type)) || rdna23_t8) ? 8 : 4;
+    if (tm != 5 && tm != 6) tm = tm <= 2 ? 2 : tm == 3 ? 3 : tm >= 8 && b_ok && ((i8_tile8_type(L.gu_type) && i8_tile8_type(L.d_type)) || rdna23_t8) ? 8 : 4;
     // Volta (i8_expert_rule.hpp, i8_tile_two_blocks): the big-grid formats read their grid from global memory, and the pick is lowered to the largest tile that keeps two blocks
     // per multiprocessor (a tile set by STRATA_I8_TM is kept; STRATA_I8_SM70=0 turns both off)
     bool gg = vo.on && i8_gg_type(L.gu_type);
@@ -8905,7 +8922,7 @@ void native_expert_i8(const NativeExpertLayout& L, const unsigned long long* grp
     const auto fitting_tile = [&](bool global_grid) {
         int t = tm;
         while (t > 2 && i8_smem_bytes(L.gu_type, L.d_type, t, global_grid) > smem_limit)
-            t = t == 8 || t == 5 ? 4 : t - 1;
+            t = t == 8 || t == 5 || t == 6 ? 4 : t - 1;
         return t;
     };
     const int stock_tile = fitting_tile(gg);
@@ -8921,7 +8938,7 @@ void native_expert_i8(const NativeExpertLayout& L, const unsigned long long* grp
     } else {
         tm = stock_tile;
     }
-    const int bm = tm == 8 ? 128 : tm == 5 ? 64 : 16 * tm;
+    const int bm = tm == 8 ? 128 : tm == 5 || tm == 6 ? 64 : 16 * tm;
     i8_tiles_kernel<<<1, 256, 0, s>>>(grp_start, n_groups, bm, tile_off);
     I8Args a{grp_ptr, grp_start, n_groups, tile_off, ent_tok, ent_dst, (const block_q8_1*) x_q8_1, hq, out, L,
              cap_entries / bm + cap_groups, i8_env_int("STRATA_I8_BISECT", 0), i8_n8_takes(i8_switch_parse(std::getenv("STRATA_I8_N8")), tm), gg};   // 8-entry slices: tile 2 by default, 2-4 with STRATA_I8_N8=1, none with 0

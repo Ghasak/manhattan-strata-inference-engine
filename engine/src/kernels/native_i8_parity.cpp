@@ -350,6 +350,12 @@ void check(int gu, int dt, int64_t H, int64_t FF, cudaStream_t s, std::mt19937& 
                     set_env("STRATA_I8_N8", "0");
                     if (hash_bits(a) != hash_bits(d8)) { std::printf("  tm %d base %d: 8-entry slices (N8) changed the bits  FAIL\n", tm, base); fail = true; }
                 }
+                if (tm == 4) {   // tile code 6, the P100 FP32 form (another card falls back to tile 4): the same bits
+                    set_env("STRATA_I8_TM", "6");
+                    const auto p6 = S.result(true, 0x7F, s);
+                    set_env("STRATA_I8_TM", "4");
+                    if (hash_bits(a) != hash_bits(p6)) { std::printf("  tm 6 base %d: the P100 form changed the bits  FAIL\n", base); fail = true; }
+                }
                 std::vector<char> active((size_t) S.cap, 0);
                 for (int e = S.active_lo; e < S.active_hi; ++e) active[(size_t) S.dst_h[(size_t) e]] = 1;
                 double e2 = 0, r2 = 0;
