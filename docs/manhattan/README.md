@@ -11,21 +11,29 @@ Fork statement and license: [`MANHATTAN.md`](../../MANHATTAN.md). How changes an
 | Host link | PCIe through a Linux container; GPU peer-to-peer reports success but copies zeros, so every GPU hand-off goes through pinned host memory |
 | Toolchain | CUDA 12.9, CMake + Ninja, `CMAKE_CUDA_ARCHITECTURES=60-real;70-real`, `STRATA_EXPERIMENTAL_SM60=ON` |
 | Card order | `CUDA_DEVICE_ORDER=PCI_BUS_ID`; the four P100s first, the two V100s last (the last card carries the output head and the MTP drafter) |
-| Model | NemoChonk-Nano-95B-A7B (Mistral 5 Nano) CHiPS-Abliterated **UD-Q4_K_XL** GGUF (2 shards, 53.4 GB) + `mmproj-BF16.gguf` (vision) + `mtp-…-Q8_0.gguf` (drafter) + `tekken.json` / `params.json` (tokenizer) |
+| Models | Live (v0.3.0): Qwen3.8-Flash-Next **UD-IQ4_XS** on the main `strata` engine, 262,144 context, one writer with 20 parked chats. Rollback (v0.2.4): NemoChonk-Nano-95B-A7B (Mistral 5 Nano) CHiPS-Abliterated **UD-Q4_K_XL** GGUF (2 shards, 53.4 GB) + `mmproj-BF16.gguf` (vision) + `mtp-…-Q8_0.gguf` (drafter) + `tekken.json` / `params.json` (tokenizer) on `strata-nemochonk` |
 
 Every expert stays in VRAM on this layout (14,848 / 14,848, no host-RAM experts).
 
 ## 2. Build
 
 ```sh
-tools/manhattan/build-nc.sh <out-dir>        # needs a clean checkout; writes <out-dir>/bin + BUILD_INFO.md
+tools/manhattan/build-all.sh <out-dir>       # both engines: bin/strata + bin/strata-nemochonk; all CPU cores, nvcc --threads 2
+tools/manhattan/build-nc.sh <out-dir>        # the Mistral (nc) engine only; needs a clean checkout; writes <out-dir>/bin + BUILD_INFO.md
 ```
 
-The script runs CMake on `engine/src/nemochonk` with `60-real;70-real` and `-DSTRATA_EXPERIMENTAL_SM60=ON`, builds
+`build-all.sh` builds both engines into one directory on all CPU cores (`nvcc --threads 2`): `bin/strata` for Qwen3.8-Flash-Next
+(main engine, global `--use_fast_math` + `-march=native` as build-007) and `bin/strata-nemochonk` + `nc_unit_test` for Mistral.
+`build-nc.sh` runs CMake on `engine/src/nemochonk` with `60-real;70-real` and `-DSTRATA_EXPERIMENTAL_SM60=ON`, builds
 `strata-nemochonk` and `nc_unit_test`, and records the git commit, `git describe`, compiler and SHA-256 of both binaries.
-It refuses a checkout with uncommitted changes (`ALLOW_DIRTY=1` overrides for experiments only).
+Both refuse a checkout with uncommitted changes (`ALLOW_DIRTY=1` overrides for experiments only) and an existing out dir.
+On the rig, `tools/manhattan/rig/dm-model flashnext | mistral | status` switches the served model (one symlink + restart, back
+to the old profile if the new one does not come up).
 
 ## 3. Run (engine flags used on the rig)
+
+Live (v0.3.0) is Qwen3.8-Flash-Next on the main `strata` engine (262,144 context, one writer with 20 parked chats); the flags
+below are the `strata-nemochonk` (Mistral 5 Nano) run.
 
 ```
 strata-nemochonk --serve --model <models>/…-UD-Q4_K_XL-00001-of-00002.gguf --gpu-ids 0,1,2,3,4,5
@@ -57,6 +65,9 @@ and `"gpu_order": "as_given"`. Sampling on the rig: temperature 1.0, top_p 0.95,
 | `STRATA_NC_SPEC_CHECK=1` | off | build every sampling distribution both ways and log any difference |
 
 ## 4. Measured results on the rig (2026-12-24)
+
+The current v0.3.0 Flash-Next numbers are in [RELEASES.md](RELEASES.md) and the top-level [README](../../README.md); the results
+below are the v0.0.1 Mistral 5 Nano runs.
 
 Same-session A/B on the CLI (256 generated tokens; decode numbers are tokens per second):
 

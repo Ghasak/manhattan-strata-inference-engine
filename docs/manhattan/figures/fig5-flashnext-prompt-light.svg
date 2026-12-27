@@ -1,0 +1,39 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="940" height="404" viewBox="0 0 940 404" role="img" aria-label="Prompt reading speed of Qwen3.8-Flash-Next at 758, 28.5k and 98k tokens: old engine vs v0.3.0" font-family="-apple-system,BlinkMacSystemFont,'Segoe UI',Helvetica,Arial,sans-serif">
+<title>Prompt reading speed of Qwen3.8-Flash-Next at 758, 28.5k and 98k tokens: old engine vs v0.3.0</title>
+<defs><marker id="arr" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0,0 L10,5 L0,10 z" fill="#666666"/></marker></defs>
+<rect width="940" height="404" rx="10" fill="#ffffff"/>
+<text x="20" y="26" font-size="13" font-weight="600" fill="#666666" text-anchor="start">Figure 5 — Qwen3.8-Flash-Next prompt reading speed, old vs v0.3.0 (tokens/s, higher is better)</text>
+<rect x="20" y="43" width="14" height="14" rx="3" fill="#257de0"/>
+<text x="42" y="56" font-size="13" font-weight="400" fill="#191919" text-anchor="start">v0.3.0 — shipped</text>
+<rect x="186" y="43" width="14" height="14" rx="3" fill="#f47230"/>
+<text x="208" y="56" font-size="13" font-weight="400" fill="#191919" text-anchor="start">Old — v0.2.4 code, old settings</text>
+<line x1="64" y1="314.0" x2="916" y2="314.0" stroke="#e6e8eb" stroke-width="1"/>
+<text x="56" y="318.0" font-size="12" font-weight="400" fill="#666666" text-anchor="end">0</text>
+<line x1="64" y1="244.0" x2="916" y2="244.0" stroke="#e6e8eb" stroke-width="1"/>
+<text x="56" y="248.0" font-size="12" font-weight="400" fill="#666666" text-anchor="end">1,000</text>
+<line x1="64" y1="174.0" x2="916" y2="174.0" stroke="#e6e8eb" stroke-width="1"/>
+<text x="56" y="178.0" font-size="12" font-weight="400" fill="#666666" text-anchor="end">2,000</text>
+<line x1="64" y1="104.0" x2="916" y2="104.0" stroke="#e6e8eb" stroke-width="1"/>
+<text x="56" y="108.0" font-size="12" font-weight="400" fill="#666666" text-anchor="end">3,000</text>
+<line x1="64" y1="314" x2="916" y2="314" stroke="#666666" stroke-width="1.2"/>
+<rect x="156.0" y="282.1" width="46" height="31.9" rx="2" fill="#257de0"/>
+<text x="179.0" y="276.08" font-size="12" font-weight="600" fill="#191919" text-anchor="middle">456</text>
+<rect x="210.0" y="288.8" width="46" height="25.2" rx="2" fill="#f47230"/>
+<text x="233.0" y="282.8" font-size="12" font-weight="600" fill="#191919" text-anchor="middle">360</text>
+<text x="206.0" y="334" font-size="12" font-weight="400" fill="#666666" text-anchor="middle">758 tokens</text>
+<text x="206.0" y="352" font-size="13" font-weight="600" fill="#191919" text-anchor="middle">+27 % faster</text>
+<rect x="440.0" y="163.8" width="46" height="150.2" rx="2" fill="#257de0"/>
+<text x="463.0" y="157.85" font-size="12" font-weight="600" fill="#191919" text-anchor="middle">2,145</text>
+<rect x="494.0" y="225.4" width="46" height="88.6" rx="2" fill="#f47230"/>
+<text x="517.0" y="219.38" font-size="12" font-weight="600" fill="#191919" text-anchor="middle">1,266</text>
+<text x="490.0" y="334" font-size="12" font-weight="400" fill="#666666" text-anchor="middle">28.5k tokens</text>
+<text x="490.0" y="352" font-size="13" font-weight="600" fill="#191919" text-anchor="middle">+69 % faster</text>
+<rect x="724.0" y="131.3" width="46" height="182.7" rx="2" fill="#257de0"/>
+<text x="747.0" y="125.30000000000001" font-size="12" font-weight="600" fill="#191919" text-anchor="middle">2,610</text>
+<rect x="778.0" y="196.1" width="46" height="117.9" rx="2" fill="#f47230"/>
+<text x="801.0" y="190.12" font-size="12" font-weight="600" fill="#191919" text-anchor="middle">1,684</text>
+<text x="774.0" y="334" font-size="12" font-weight="400" fill="#666666" text-anchor="middle">98k tokens</text>
+<text x="774.0" y="352" font-size="13" font-weight="600" fill="#191919" text-anchor="middle">+55 % faster</text>
+<text x="470" y="374" font-size="12" font-weight="400" fill="#666666" text-anchor="middle">4 Tesla P100 + 2 Tesla V100 · medians (6 short runs, 2 long runs) · temperature 1.0, 256 output tokens</text>
+<text x="470" y="392" font-size="12" font-weight="400" fill="#666666" text-anchor="middle">cards at 60 °C or less before each long read</text>
+</svg>

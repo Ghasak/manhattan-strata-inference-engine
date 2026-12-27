@@ -1,7 +1,7 @@
 # Engine method — how this fork's engine code is changed, tested, released and shipped
 
-This is the working method used for v0.0.1 → v0.2.0 (Mistral 5 Nano on 4 × P100 + 2 × V100). Use it for every
-future change, and for every new model. It sits on top of [BRANCHING.md](BRANCHING.md) (git-flow, enforced) and
+This is the working method used for v0.0.1 → v0.2.0 (Mistral 5 Nano on 4 × P100 + 2 × V100) and v0.3.0 (Qwen3.8-Flash-Next on
+the main `strata` engine). Use it for every future change, and for every new model. It sits on top of [BRANCHING.md](BRANCHING.md) (git-flow, enforced) and
 [MAINTAINING.md](MAINTAINING.md) (where things live). Trackers: [IDEAS.md](IDEAS.md), [RELEASES.md](RELEASES.md).
 
 ```
@@ -83,8 +83,11 @@ Run it on **one P100 and one V100** (`CUDA_DEVICE_ORDER=PCI_BUS_ID CUDA_VISIBLE_
 - Never edit engine code on the rig. The rig only fetches from GitHub.
 - Feature branches: a git worktree under the test area, e.g.
   `git fetch origin feature/x:refs/remotes/origin/feature/x && git worktree add -f <test-area>/wt-x origin/feature/x`.
-- Build with `tools/manhattan/build-nc.sh <new dir>` (CUDA 12.9, `60-real;70-real`). **Build directories are never
-  reused** (the script refuses an existing dir). Use low `JOBS` / `nice` while the live engine serves.
+- Build both engines with `tools/manhattan/build-all.sh <new dir>`: `bin/strata` (main engine, Qwen3.8-Flash-Next; global
+  `--use_fast_math` and `-march=native` as build-007) and `bin/strata-nemochonk` + `nc_unit_test` (Mistral, via `build-nc.sh`),
+  plus `native_i8_parity`, `mmvq_il_parity` and `SHA256SUMS`; CUDA 12.9, `60-real;70-real`, all CPU cores (`JOBS` overrides),
+  `nvcc --threads 2`. `tools/manhattan/build-nc.sh <new dir>` builds the Mistral engine only. **Build directories are never
+  reused** (both scripts refuse an existing dir). Never run a build beside a timed test.
 - Release builds come only from a tag: `git checkout manhattan-vX.Y.Z`, build into
   `…/builds/strata-build-NNN-manhattan-vX.Y.Z-<sha>-sm60-sm70-cuda129-<stamp>`.
 - Use exact paths in scripts: a glob such as `strata-build-018-*` also matches the `.build` scratch dir next to it.
@@ -102,6 +105,8 @@ Run it on **one P100 and one V100** (`CUDA_DEVICE_ORDER=PCI_BUS_ID CUDA_VISIBLE_
   — it is the stable decode number.
 - MTP acceptance at temperature 1.0 swings ±10 points between runs; one low-acceptance run can move a median.
   Compare tok/step and acceptance, not only tok/s.
+- Wait for the cards to cool before each long read: a hot P100 falls from 1,328 MHz to about 600 and slows the whole pipeline.
+  Never run a build beside a timed test: the build uses all CPU cores and moves the numbers.
 
 ### 6.2 Decode A/B — `tools/manhattan/ab-nc.sh`
 ```sh
@@ -143,7 +148,8 @@ ratio `r` went 62 → 600 after the tiled kernels, +34 % PP at 28k with no code 
 | Never touch the cards that belong to another service (here the two P40s, nvidia-smi idx 6, 7) | Always `CUDA_DEVICE_ORDER=PCI_BUS_ID` and the GPU list from `tools/manhattan/rig.env`. |
 | Never cut a live chat | Idle check (live log unchanged ≥ 120 s) before stopping the live unit. |
 | Always restore the live service | Run every test session through `tools/manhattan/rig/rig_run.sh <command>`: it stops the live unit, runs the command, and on exit kills every leftover test engine, waits for empty cards, restarts the live unit and checks that **100 %** of the experts are in VRAM (restarts once if not). |
-| One GPU user at a time | Never run a bench or unit test while another session uses the cards; chain sessions instead of overlapping them. |
+| One GPU user at a time | Never run a bench or unit test while another session uses the cards; chain sessions instead of overlapping them. Never run a build beside a timed test. |
+| Keep the per-layer-embedding (PLE) shard on NVMe | On SAS the PLE shard gave 99 rows per second and about 22 tokens per second of writing. |
 | Stop a session cleanly | Kill the session script, its bench script and the engine by PID; then confirm the live unit loaded with 100 % experts. A `pkill` pattern that misses the engine leaves VRAM taken and the live unit starts degraded. |
 | Rollback profiles stay byte-identical | Check their md5 before and after every switch. |
 
@@ -181,6 +187,8 @@ ratio `r` went 62 → 600 after the tiled kernels, +34 % PP at 28k with no code 
    check, unit tests of the new build on a P100 and a V100, symlink, start, health, 100 % experts, 0 errors, text +
    picture smoke, parking metrics, old profile md5 unchanged. **Any failed check rolls back to the old profile.**
 5. Update the host check tool (`dm-model-swap`) and the project records the same day.
+6. Switch the served model with `tools/manhattan/rig/dm-model flashnext | mistral | status`: one symlink + restart, back to the
+   old profile if the new one does not come up.
 
 ---
 
@@ -200,7 +208,9 @@ ratio `r` went 62 → 600 after the tiled kernels, +34 % PP at 28k with no code 
 
 | Tool | Use |
 |---|---|
+| `tools/manhattan/build-all.sh` | build both engines into a new dir: `bin/strata`, `bin/strata-nemochonk`, `nc_unit_test`, parity tools, `SHA256SUMS` |
 | `tools/manhattan/build-nc.sh` | build `strata-nemochonk` + `nc_unit_test` into a new dir, writes `BUILD_INFO.md` |
+| `tools/manhattan/rig/dm-model` | switch the served model (`flashnext | mistral | status`): one symlink + restart, back to the old profile on failure |
 | `tools/manhattan/rig.env` | model paths, GPU order, split, unit-test cards of this rig |
 | `tools/manhattan/ab-nc.sh` | same-session decode A/B (+ unit tests, greedy text, prefill) |
 | `tools/manhattan/draft_vocab.py` | build the MTP draft-head token list from a text corpus |

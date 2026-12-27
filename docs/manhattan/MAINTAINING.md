@@ -28,8 +28,12 @@ recorded in **[RELEASES.md](RELEASES.md)**, ideas in **[IDEAS.md](IDEAS.md)**.
    restores the old path, and is measured A/B in the same session (same card heat).
 3. The rig runs **tagged releases from `master`**. A feature branch may be built on the rig for testing, but it does not
    become the boot default until it is released.
-4. On the rig: `git fetch --tags && git checkout manhattan-vX.Y.Z`, build with `tools/manhattan/build-nc.sh <new dir>` into a new,
-   never-reused build directory, run the gates (§4), then point the service at the new build with a new profile.
+4. On the rig: `git fetch --tags && git checkout manhattan-vX.Y.Z`, build with `tools/manhattan/build-all.sh <new dir>` into a new,
+   never-reused build directory (`build-all.sh` builds both engines — `bin/strata` for Qwen3.8-Flash-Next and `bin/strata-nemochonk`
+   for Mistral — on all CPU cores with `nvcc --threads 2`; `build-nc.sh` builds the Mistral engine only), run the gates (§4), then
+   point the service at the new build with a new profile. Switch the served model with
+   `tools/manhattan/rig/dm-model flashnext | mistral | status` (one symlink + restart; back to the old profile if the new one does
+   not come up).
 
 Never commit private data: host names, IP addresses, gateway URLs, keys, e-mail addresses, chat content.
 
@@ -42,7 +46,7 @@ git checkout -b feature/upstream-v0.2.XX develop
 git merge --no-ff v0.2.XX                                     # the new upstream tag; resolve conflicts file by file
 #   README.md: keep ours; copy upstream's new README into README.upstream.md (keep its first quote line)
 #   engine/src/nemochonk/*, terminal/serve/*: keep both sides' intent; re-run the gates
-tools/manhattan/build-nc.sh /tmp/try-0.2.XX                   # then the gates in §4 on the rig
+tools/manhattan/build-all.sh /tmp/try-0.2.XX                  # then the gates in §4 on the rig
 git push -u origin feature/upstream-v0.2.XX && gh pr create --base develop
 ```
 
@@ -59,3 +63,9 @@ An upstream move is at least a MINOR release; record the new base in [RELEASES.m
 | Speed A/B vs the previous build, same session: drafter off greedy, MTP depth 2 at temp 1.0, and `--bench --pp 7210,28302` | not slower |
 | `python -m unittest serve.test_restore_reasoning` in `terminal/` (front-end changes) | OK |
 | On the service: `/health` 200 from the new process, all experts in VRAM, parking line in the log, a text and a picture request, a 4-chat parking round trip | pass |
+
+## 5. Lessons from the rig
+
+- Wait for the cards to cool before each long read: a hot P100 falls from 1,328 MHz to about 600 and slows the whole pipeline.
+- Keep the per-layer-embedding (PLE) shard on NVMe: on SAS it gave 99 rows per second and about 22 tokens per second of writing.
+- Never run a build beside a timed test.

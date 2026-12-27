@@ -1,9 +1,9 @@
 # Manhattan Strata — a fork of Strata for NVIDIA Pascal (P100) + Volta (V100)
 
 This repository is a **fork of [Strata](https://github.com/Niko1221/Strata)** by Niko1221 and the Strata contributors.
-It keeps Strata's code and history and adds a small set of patches so that the **NemoChonk / Mistral 5 Nano** engine
-(`strata-nemochonk`, the `nc` engine in `engine/src/nemochonk/`) runs well on a **mixed 4 × Tesla P100 (sm_60) +
-2 × Tesla V100 (sm_70)** rig — cards the upstream release does not target.
+It keeps Strata's code and history and adds patches for the main `strata` engine (**Qwen3.8-Flash-Next**, live since v0.3.0) and
+for the **NemoChonk / Mistral 5 Nano** engine (`strata-nemochonk`, the `nc` engine in `engine/src/nemochonk/`, rollback v0.2.4),
+so both run well on a **mixed 4 × Tesla P100 (sm_60) + 2 × Tesla V100 (sm_70)** rig — cards the upstream release does not target.
 
 It is not an official Strata release and it is not affiliated with or endorsed by the Strata authors. Upstream Strata
 is the place for everything that is not specific to this hardware.
@@ -20,7 +20,7 @@ fork. The changes added in this fork are:
 
 ## What is different from upstream
 
-Release **`v0.0.1`** on branch **`master`** (the default branch) = upstream tag **`v0.2.41`** (`b931c306`) + one commit per change:
+The first release, **`v0.0.1`**, on branch **`master`** (the default branch) = upstream tag **`v0.2.41`** (`b931c306`) + one commit per change (latest release: **`v0.3.0`**, 2026-12-28):
 
 | Commit subject | Area |
 |---|---|
@@ -38,8 +38,9 @@ Release **`v0.0.1`** on branch **`master`** (the default branch) = upstream tag 
 `git log v0.2.41..v0.0.1` lists them with full descriptions. Upstream `main` is mirrored as `upstream-main` in this fork.
 
 Releases (each one built and gated on the rig) are tracked in [`docs/manhattan/RELEASES.md`](docs/manhattan/RELEASES.md):
-**`v0.0.1`** — Strata v0.2.41 + 12 change commits (11 nc engine, 1 serve front end); live on the rig since 2026-12-24
-(the same code was first tagged `manhattan-v0.2.41-r1`). Branching follows git-flow:
+**`v0.3.0`** — live since 2026-12-28 00:57 JST: Qwen3.8-Flash-Next on 4 × P100 + 2 × V100, one build with both engines; rollback
+**`v0.2.4`** (NemoChonk-Nano-95B-A7B, Mistral 5 Nano, on `strata-nemochonk`); the first release **`v0.0.1`** = Strata v0.2.41 + 12
+change commits (11 nc engine, 1 serve front end), first tagged `manhattan-v0.2.41-r1`. Branching follows git-flow:
 [`docs/manhattan/BRANCHING.md`](docs/manhattan/BRANCHING.md).
 
 Details, flags, the build recipe, measured numbers and how to take in new upstream releases:
