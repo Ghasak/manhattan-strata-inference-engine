@@ -6,7 +6,8 @@
 // The code here is our own, on this file family's decode, activation image and tile tables, so it covers every format they do (Q5_0 included).
 //
 // NOT bit-identical to the other tiles: weights (code x scale), activations (code x scale) and the 32-step chains round to FP16, a relative 2^-11 a step, far below the
-// int8 activations' own error (native_i8_parity bounds it against the grouped kernels).  Deterministic: a row's walk starts at a position of its own, whatever its tile.
+// int8 activations' own error (native_i8_parity bounds it against the grouped kernels).  Each entry's activations are divided by a power of two of their own first,
+// so no size of them overflows FP16.  Deterministic: a row's walk starts at a position of its own, whatever its tile.
 //
 // Shape.  A block of 256 threads owns 128 weight rows (gate/up: 64 gate + the same 64 up) x 64 entries, a thread 8 x 4 of them; K goes in stages of 64 values.
 // Gate/up: a thread's 8 rows are 4 gate rows and the same 4 up rows, so SwiGLU needs no exchange.  Under 32 KB of shared memory: two blocks per SM.
@@ -20,7 +21,7 @@ struct I8QSmem {
     static constexpr int GW = i8_gg_type(T) ? 0 : (i8_grid_words(T) + 3) / 4 * 4;
     static constexpr int SG = i8_sign_type(T) ? 512 : 0;
     // words; o_w and o_a stay adjacent: the gate/up epilogue lays 64 x 65 floats over them
-    static constexpr int o_sg = GW, o_w = o_sg + SG, o_a = o_w + 128 * I8Q_LD * 2, o_src = o_a + I8Q_BM * I8Q_LD * 2, total = o_src + I8Q_BM;
+    static constexpr int o_sg = GW, o_w = o_sg + SG, o_a = o_w + 128 * I8Q_LD * 2, o_src = o_a + I8Q_BM * I8Q_LD * 2, o_sc = o_src + I8Q_BM, total = o_sc + I8Q_BM;
     static constexpr size_t bytes = (size_t) total * 4;
 };
 static_assert(I8QSmem<18>::bytes <= 32 * 1024 && I8QSmem<22>::bytes <= 32 * 1024 && I8QSmem<23>::bytes <= 32 * 1024 && I8QSmem<6>::bytes <= 32 * 1024 &&
@@ -40,6 +41,7 @@ i8q_kernel(const unsigned long long* __restrict__ grp_ptr, const int32_t* __rest
     uint2* const s_w = (uint2*) (smem + SM::o_w);     // [weight row][16]: 4 halves each
     uint2* const s_a = (uint2*) (smem + SM::o_a);     // [entry][16]
     int* const s_src = (int*) (smem + SM::o_src);
+    float* const s_sc = (float*) (smem + SM::o_sc);   // a power of two per entry above its largest activation: FP16 holds the row whatever its size
     const uint32_t* const grid_rd = i8_gg_type(T) ? i8_grid_src<T>() : s_grid;
 
     const int ng = *n_groups;
@@ -92,6 +94,22 @@ i8q_kernel(const unsigned long long* __restrict__ grp_ptr, const int32_t* __rest
     const int ae = tid & 63, apart = (tid >> 6) & 1;
     const bool aon = tid < 128 && ae < nv;
     I8P const abase = I8_GPTR(A) + (size_t) (aon ? s_src[ae] : 0) * (size_t) ((K / 32) * 36) + (size_t) apart * 36;
+    {   // 127 x the row's largest block scale, rounded up to a power of two (exact to divide by and to multiply back)
+        float* const s_m = (float*) s_a;
+        float m = 0.0f;
+        if (ae < nv) {
+            I8P row = I8_GPTR(A) + (size_t) s_src[ae] * (size_t) ((K / 32) * 36);
+            for (int b = tid >> 6; b < K / 32; b += 4) m = fmaxf(m, __uint_as_float(i8_ldw(row + (size_t) b * 36)));
+        }
+        s_m[tid] = m;
+        __syncthreads();
+        if (tid < I8Q_BM) {
+            const uint32_t e = __float_as_uint(127.0f * fmaxf(fmaxf(s_m[tid], s_m[64 + tid]), fmaxf(s_m[128 + tid], s_m[192 + tid]))) & 0x7F800000u;
+            s_sc[tid] = e == 0u ? 1.0f : 2.0f * __uint_as_float(e);
+        }
+        __syncthreads();
+    }
+    const float a_inv = __uint_as_float(0x7F000000u - __float_as_uint(s_sc[ae]));   // 1 / a power of two
 
     const int ty = tid >> 4, tx = tid & 15;     // this thread's entries 4 ty .. +3 and shared weight rows 8 tx .. +7
     const bool on = 8 * (tid >> 5) < nv;        // uniform per warp
@@ -134,7 +152,7 @@ i8q_kernel(const unsigned long long* __restrict__ grp_ptr, const int32_t* __rest
             for (int k = 0; k < 8; ++k) o[k] = scaled(q[k], k < 4 ? d0 : d1);
         }
         if (tid < 128) {
-            const __half2 d = dup(__uint_as_float(ar[0]));
+            const __half2 d = dup(__uint_as_float(ar[0]) * a_inv);
             uint2* const o = s_a + ae * I8Q_LD + apart * 8;
 #pragma unroll
             for (int k = 0; k < 8; ++k) o[k] = scaled(ar[1 + k], d);
@@ -178,6 +196,12 @@ i8q_kernel(const unsigned long long* __restrict__ grp_ptr, const int32_t* __rest
         __syncthreads();
     }
 
+#pragma unroll
+    for (int i = 0; i < 4; ++i) {
+        const float sc = s_sc[4 * ty + i];
+#pragma unroll
+        for (int r = 0; r < 8; ++r) acc[i][r] *= sc;
+    }
     if constexpr (GU) {
         float* const F = (float*) s_w;   // [feature 0-63][entry]: H
 #pragma unroll
