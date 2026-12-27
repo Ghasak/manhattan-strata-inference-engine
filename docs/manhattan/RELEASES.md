@@ -11,8 +11,9 @@ format. The upstream base is recorded in every row.
 
 | Version | Date | Upstream base | Model(s) | Headline | Enhancements | Rig build / profile | Status |
 |---|---|---|---|---|---|---|---|
+| [v0.4.0](#v040) | 2026-12-28 | Strata v0.2.44 (`464a7bde`) | Qwen3.8-Flash-Next UD-IQ4_XS + NemoChonk-Nano-95B-A7B | Upstream Strata v0.2.42 to v0.2.44 merged, all our changes kept; repeatable upstream sync tool and log | E-029, E-030 | build-024 / profile-026 (Flash-Next), profile-027 (NemoChonk) | **live** (since 2026-12-28) |
 | [v0.3.1](#v031) | 2026-12-28 | Strata v0.2.41 (`b931c306`) | as v0.3.0 | Documents, README speed figures, all-core builds; no engine change | — | none (the rig runs v0.3.0) | released |
-| [v0.3.0](#v030) | 2026-12-28 | Strata v0.2.41 (`b931c306`) | Qwen3.8-Flash-Next UD-IQ4_XS (main engine) + NemoChonk-Nano-95B-A7B (unchanged) | Flash-Next prompts on P100: FP16 / FP32 expert tiles; Q5_0 and Q6_K decode kernels; one build with both engines | E-024 … E-028 | build-023 / profile-025 | **live** (since 2026-12-28 00:57 JST) |
+| [v0.3.0](#v030) | 2026-12-28 | Strata v0.2.41 (`b931c306`) | Qwen3.8-Flash-Next UD-IQ4_XS (main engine) + NemoChonk-Nano-95B-A7B (unchanged) | Flash-Next prompts on P100: FP16 / FP32 expert tiles; Q5_0 and Q6_K decode kernels; one build with both engines | E-024 … E-028 | build-023 / profile-025 | rollback (live 2026-12-28 from 00:57 JST) |
 | [v0.2.4](#v024) | 2026-12-25 | Strata v0.2.41 (`b931c306`) | NemoChonk-Nano-95B-A7B (Mistral 5 Nano) | Copy (lookup) drafts behind a measured cost gate, on by default with MTP | E-023 | build-022 / profile-024 | rollback (since 2026-12-28) |
 | [v0.2.3](#v023) | 2026-12-25 | Strata v0.2.41 (`b931c306`) | NemoChonk-Nano-95B-A7B (Mistral 5 Nano) | Hotfix: image chats use whole-segment pipelined prefill; 1M context | E-022 | build-021 / profile-023 | superseded by v0.2.4 |
 | [v0.2.1](#v021) | 2026-12-25 | Strata v0.2.41 (`b931c306`) | NemoChonk-Nano-95B-A7B (Mistral 5 Nano) | Hotfix: fast image encoding (GPU patch embed / merger / encoder blocks, parallel per-card encode, image cache) | E-021 | build-019 / profile-021 | superseded by v0.2.3 |
@@ -21,6 +22,22 @@ format. The upstream base is recorded in every row.
 | [v0.0.1](#v001) | 2026-12-24 | Strata v0.2.41 (`b931c306`) | NemoChonk-Nano-95B-A7B (Mistral 5 Nano) | First release: 6-card P100 + V100 support for the nc engine | E-001 … E-012 | build-016 / profile-019 | superseded |
 
 ---
+
+## v0.4.0
+
+*2026-12-28 · tag `manhattan-v0.4.0` · release from `develop` (`release/v0.4.0`) · upstream base Strata v0.2.44 (`464a7bde`).*
+
+**Why:** the first move to a newer upstream base. 138 upstream commits are merged; seven files conflicted and our changes stay in all of them.
+What upstream brings and how each conflict was resolved: [UPSTREAM_SYNC.md](UPSTREAM_SYNC.md#v0244).
+
+| ID | Change | Area | Files | Switch |
+|---|---|---|---|---|
+| E-029 | Upstream Strata v0.2.44: fixes for stopped requests, tool calls, streaming and answer routing | both engines, front end | see the sync log | — |
+| E-030 | `upstream-sync.sh` (`check`, `start`, `verify`, `log`), its self-test, the sync log, and a `gitflow-guard` rule that asks for the log entry | tools | `tools/manhattan/upstream-sync.sh`, `tools/gitflow/check.sh`, `docs/manhattan/UPSTREAM_SYNC.md` | — |
+
+**Changed default (NemoChonk):** a sampled request without a seed now gets a random seed (before: 42).
+
+**Limits:** no test was run on the cards for this release (owner's order), so its speed is not measured; the figures in the README are v0.3.0's.
 
 ## v0.3.1
 
