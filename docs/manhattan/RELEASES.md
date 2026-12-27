@@ -11,6 +11,7 @@ format. The upstream base is recorded in every row.
 
 | Version | Date | Upstream base | Model(s) | Headline | Enhancements | Rig build / profile | Status |
 |---|---|---|---|---|---|---|---|
+| [v0.3.1](#v031) | 2026-12-28 | Strata v0.2.41 (`b931c306`) | as v0.3.0 | Documents, README speed figures, all-core builds; no engine change | — | none (the rig runs v0.3.0) | released |
 | [v0.3.0](#v030) | 2026-12-28 | Strata v0.2.41 (`b931c306`) | Qwen3.8-Flash-Next UD-IQ4_XS (main engine) + NemoChonk-Nano-95B-A7B (unchanged) | Flash-Next prompts on P100: FP16 / FP32 expert tiles; Q5_0 and Q6_K decode kernels; one build with both engines | E-024 … E-028 | build-023 / profile-025 | **live** (since 2026-12-28 00:57 JST) |
 | [v0.2.4](#v024) | 2026-12-25 | Strata v0.2.41 (`b931c306`) | NemoChonk-Nano-95B-A7B (Mistral 5 Nano) | Copy (lookup) drafts behind a measured cost gate, on by default with MTP | E-023 | build-022 / profile-024 | rollback (since 2026-12-28) |
 | [v0.2.3](#v023) | 2026-12-25 | Strata v0.2.41 (`b931c306`) | NemoChonk-Nano-95B-A7B (Mistral 5 Nano) | Hotfix: image chats use whole-segment pipelined prefill; 1M context | E-022 | build-021 / profile-023 | superseded by v0.2.4 |
@@ -20,6 +21,14 @@ format. The upstream base is recorded in every row.
 | [v0.0.1](#v001) | 2026-12-24 | Strata v0.2.41 (`b931c306`) | NemoChonk-Nano-95B-A7B (Mistral 5 Nano) | First release: 6-card P100 + V100 support for the nc engine | E-001 … E-012 | build-016 / profile-019 | superseded |
 
 ---
+
+## v0.3.1
+
+*2026-12-28 · tag `manhattan-v0.3.1` · release from `develop` (`release/v0.3.1`) · upstream base Strata v0.2.41 (`b931c306`).*
+
+No file under `engine/` or `terminal/` differs from v0.3.0, so the rig keeps running build-023. README and guides describe v0.3.0, with
+figures 5 to 8; `build-all.sh` uses all CPU cores and compiles the sm_60 and sm_70 passes of a file in parallel (`nvcc --threads 2`; this
+flag has not been used for a full build yet).
 
 ## v0.3.0
 
