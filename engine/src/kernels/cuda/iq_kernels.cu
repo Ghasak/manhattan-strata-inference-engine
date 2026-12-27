@@ -1157,7 +1157,10 @@ inline int kq_split_env() noexcept {
     return env;
 }
 template<int TY> inline bool split_off() {
-    if constexpr (!kq_type<TY>) {
+    if constexpr (TY == 6) {   // Q5_0: STRATA_Q50_SPLIT=0 keeps the per-entry kernels
+        static const bool off = [] { const char* v = std::getenv("STRATA_Q50_SPLIT"); return v != nullptr && v[0] == '0'; }();
+        return off;
+    } else if constexpr (!kq_type<TY>) {
         return false;
     } else {
         const int env = kq_split_env();
@@ -1590,6 +1593,36 @@ template<> struct Split<20> {   // IQ4_NL
         sumi = ggml_cuda_dp4a(r.v[1].y, p1.y, sumi);
         const float d = r.dw * d8;
         return d * sumi;
+    }
+};
+template<> inline constexpr bool kSplit<6> = true;
+template<> struct Split<6> {   // Q5_0: the codes centred at load (code - 16 as int8), so an item's integer is vec_dot_q5_0_q8_1's sumi - 16 sumu
+    struct W { int2 v[2]; float dw; };
+    __device__ __forceinline__ static int centre(uint32_t c) { return (int) (((c | 0x80808080u) - 0x10101010u) ^ 0x80808080u); }
+    template<bool STAGE_GRID = false>
+    __device__ static W load(const void* __restrict__ vbq, int kbx, int iqs, const uint32_t* __restrict__ = nullptr) {
+        const block_q5_0* b = (const block_q5_0*) vbq + kbx;
+        const uint32_t qh = (uint32_t) get_int_b2(b->qh, 0);
+        W r;
+#pragma unroll
+        for (int l = 0; l < 2; ++l) {
+            const uint32_t vl = (uint32_t) get_int_b2(b->qs, iqs + l), h0 = qh >> (4 * (iqs + l)), h1 = h0 >> 16;
+            const auto hi = [](uint32_t h) { return ((h << 4) & 0x10u) | ((h << 11) & 0x1000u) | ((h << 18) & 0x100000u) | ((h << 25) & 0x10000000u); };
+            r.v[l].x = centre((vl & 0x0F0F0F0Fu) | hi(h0));
+            r.v[l].y = centre(((vl >> 4) & 0x0F0F0F0Fu) | hi(h1));
+        }
+        r.dw = __half2float(b->d);
+        return r;
+    }
+    __device__ static float apply(const W& r, const block_q8_1* __restrict__ bq8_1, int iqs) {
+        const int* q8 = (const int*) bq8_1->qs + iqs;
+        int sumi = 0;
+#pragma unroll
+        for (int l = 0; l < 2; ++l) {
+            sumi = ggml_cuda_dp4a(r.v[l].x, q8[l + 0], sumi);
+            sumi = ggml_cuda_dp4a(r.v[l].y, q8[l + 4], sumi);
+        }
+        return r.dw * __low2float(bq8_1->ds) * (float) sumi;
     }
 };
 template<> inline constexpr bool kSplit<23> = true;
@@ -3013,7 +3046,7 @@ __global__ void __launch_bounds__(256) native_down_multi_kernel(const unsigned l
             return;
         }
     } else
-    if constexpr (SUB_DOWN && (TD == 20 || TD == 40)) {   // IQ4_NL (K 40) and NVFP4 (K 20): 8-lane rows
+    if constexpr (SUB_DOWN && (TD == 20 || TD == 40 || TD == 6)) {   // IQ4_NL, Q5_0 (K 40) and NVFP4 (K 20): 8-lane rows
         if (hb == 20) {
             const int r = blockIdx.x * 32 + (threadIdx.x >> 3);
             const int t = threadIdx.x & 7;
@@ -7382,7 +7415,7 @@ __global__ void __launch_bounds__(NT) native_down_lds_kernel(const unsigned long
                             return;
                         }
                     }
-                    if constexpr (kSplit<TD> && (TD == 20)) {
+                    if constexpr (kSplit<TD> && (TD == 20 || TD == 6)) {
                         if (n_items == 40) {
                             int off[NTC];
 #pragma unroll
@@ -10037,7 +10070,7 @@ void native_expert_grouped(const NativeExpertLayout& L, const unsigned long long
     const bool tq_sub8 = (L.d_type == 144 || L.d_type == 146) && !g_old_kernels && !g_no_sub16_gu && L.n_ff == 640 && (tq_stage_on() || tq_sub8_on());   // the trellis down rows as 8-lane rows
     // iq_sub64_d: the IQ types' 16-call down rows at FF 512 as 8-lane rows (launch_down's NV16_SUB8 kernel), 32 a block
     const int d_rows = iq_sub64_d(L) ? 32 :
-                       (!g_old_kernels && !g_no_sub16_gu && L.n_ff == 640) ? (L.d_type == 20 || L.d_type == 40 || tq_sub8 ? 32 : (L.d_type == 42 ? 16 : 8)) : 8;
+                       (!g_old_kernels && !g_no_sub16_gu && L.n_ff == 640) ? (L.d_type == 20 || L.d_type == 40 || (L.d_type == 6 && !split_off<6>()) || tq_sub8 ? 32 : (L.d_type == 42 ? 16 : 8)) : 8;
     const int tq_ch = tq_sub8 ? tq_row_chunks() : 1;   // the staged trellis down kernel takes this many 32-row chunks a block
     const dim3 gd((unsigned) (((L.n_embd + d_rows - 1) / d_rows + tq_ch - 1) / tq_ch), (unsigned) gy);
 #if STRATA_DOWN_WS_BUILT
@@ -10061,7 +10094,7 @@ void native_expert_grouped(const NativeExpertLayout& L, const unsigned long long
 #ifdef STRATA_Q6K_EXPERTS
                               L.d_type == 14 ||
 #endif
-                              L.d_type == 16 || L.d_type == 17 || L.d_type == 18 || L.d_type == 21 ||
+                              (L.d_type == 6 && !split_off<6>()) || L.d_type == 16 || L.d_type == 17 || L.d_type == 18 || L.d_type == 21 ||
                               L.d_type == 22 || L.d_type == 23 ||
                               L.d_type == 42 || L.d_type == 40 || (L.d_type == 20 && !gfx1151_exp8(dev_d)));
     if ((em0d == 7 || em0d == 8) && lds_down_ok) {
@@ -10176,6 +10209,7 @@ void native_expert_grouped(const NativeExpertLayout& L, const unsigned long long
 #define STRATA_DOWN_LDS_IQ(T) STRATA_DOWN_LDS_PDL(T)
 #endif
         switch (L.d_type) {
+            case 6:  STRATA_DOWN_LDS_PDL(6); break;
             case 8:  if (halo_sub512) STRATA_DOWN_LDS_PDL_H(8); else STRATA_DOWN_LDS_PDL(8); break;
             case 10: if (kqp_sub8) STRATA_DOWN_LDS_PDL_S8(10); else STRATA_DOWN_LDS_PDL(10); break;
             case 11: if (kqp_sub8) STRATA_DOWN_LDS_PDL_S8(11); else STRATA_DOWN_LDS_PDL(11); break;
