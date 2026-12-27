@@ -11,6 +11,7 @@ format. The upstream base is recorded in every row.
 
 | Version | Date | Upstream base | Model(s) | Headline | Enhancements | Rig build / profile | Status |
 |---|---|---|---|---|---|---|---|
+| [v0.3.0](#v030) | 2026-12-28 | Strata v0.2.41 (`b931c306`) | Qwen3.8-Flash-Next UD-IQ4_XS (main engine) + NemoChonk-Nano-95B-A7B (unchanged) | Flash-Next prompts on P100: FP16 / FP32 expert tiles; Q5_0 and Q6_K decode kernels; one build with both engines | E-024 … E-028 | build-023 / profile-025 | released |
 | [v0.2.4](#v024) | 2026-12-25 | Strata v0.2.41 (`b931c306`) | NemoChonk-Nano-95B-A7B (Mistral 5 Nano) | Copy (lookup) drafts behind a measured cost gate, on by default with MTP | E-023 | build-022 / profile-024 | released (ship pending) |
 | [v0.2.3](#v023) | 2026-12-25 | Strata v0.2.41 (`b931c306`) | NemoChonk-Nano-95B-A7B (Mistral 5 Nano) | Hotfix: image chats use whole-segment pipelined prefill; 1M context | E-022 | build-021 / profile-023 | **live** (since 2026-12-25 18:18 JST) |
 | [v0.2.1](#v021) | 2026-12-25 | Strata v0.2.41 (`b931c306`) | NemoChonk-Nano-95B-A7B (Mistral 5 Nano) | Hotfix: fast image encoding (GPU patch embed / merger / encoder blocks, parallel per-card encode, image cache) | E-021 | build-019 / profile-021 | superseded by v0.2.3 (rollback) |
@@ -19,6 +20,42 @@ format. The upstream base is recorded in every row.
 | [v0.0.1](#v001) | 2026-12-24 | Strata v0.2.41 (`b931c306`) | NemoChonk-Nano-95B-A7B (Mistral 5 Nano) | First release: 6-card P100 + V100 support for the nc engine | E-001 … E-012 | build-016 / profile-019 | rollback |
 
 ---
+
+## v0.3.0
+
+*2026-12-28 · tag `manhattan-v0.3.0` · release from `develop` (`release/v0.3.0`) · upstream base Strata v0.2.41 (`b931c306`).*
+
+**Why:** the first release that works on the main `strata` engine, for Qwen3.8-Flash-Next on 4 × P100 + 2 × V100. One build
+(`tools/manhattan/build-all.sh`) now holds both engines; `rig/dm-model flashnext | mistral` switches the served model. No file of the
+nc (Mistral) engine or of the front end differs from v0.2.4.
+
+### Enhancements
+
+| ID | Change | Area | Files | Measured effect (P100-16, 2026-12-27) | Switch |
+|---|---|---|---|---|---|
+| E-024 | I-045: FP32 tile form of the int8 prompt-expert kernels on sm_60, bit-identical to the dp4a tiles | prompt speed | `i8p_pascal.cuh`, `i8_expert.cuh`, `iq_kernels.cu` | one layer, IQ3_XXS / Q5_0, 4,096 tokens: 153.4 (FP16 + cuBLAS) → 87.1 ms | on; `STRATA_I8_P100=0` |
+| E-025 | I-032: FP16 (HFMA2) tile form, technique from Megla123/Scream-P100 (MIT); FP16 rounding | prompt speed | `i8p_half2.cuh` | the same layer: 87.1 → 53.0 ms; error against the FP32 reference 1.44 % (tile 6: 1.43 %) | opt-in `STRATA_I8_HALF2=1` |
+| E-026 | I-046: Q5_0 down experts on the decode-once 8-lane kernels, bit-identical | decode speed | `iq_kernels.cu` | 12 experts × 3 tokens: 262 → 68 µs (V100 72 → 33 µs); no whole-model gain proven | on; `STRATA_Q50_SPLIT=0` |
+| E-027 | I-047: P100 Q6_K decode GEMV (16-byte ring loads, FP32) | decode speed | `q6k_p100.cuh`, `native_mmvq.cu` | 2560 × 10240: 105.9 → 67.9 µs (1 column), 172.2 → 117.2 µs (3); 2560 × 512 at 1 column is slower (9.6 → 13.0 µs); relative error 8e-8 | on; `STRATA_Q6_P100=0` |
+| E-028 | `build-all.sh` (both engines), `rig/dm-model` | tools | `tools/manhattan/` | — | — |
+
+`STRATA_VERIFY_ECAP` (I-035, adapted from jmnargi/Strata-V100, MIT) is in the code, off, and was never measured here: it changes the output.
+
+### Whole model (MEASURED, server, temp 1.0 / top_p 0.95, 256 out, cards at 60 C or less before each long read, fans 3,000 RPM)
+
+| Prompt tokens | v0.2.4 build, profile-017 settings | this code + the switches below, without E-027 | Gain |
+|---|---|---|---|
+| 757 (n = 6, median) | 360 tok/s, TTFT 2.12 s | 455 tok/s, 1.69 s | +26 % |
+| 28,544 (n = 2) | 1,266 tok/s, 22.6 s | 1,819 tok/s, 15.8 s | +44 % |
+| 98,282 (n = 2) | 1,684 tok/s, 58.5 s | 2,454 tok/s, 40.2 s | +46 % |
+
+Switches that already existed and are now set in profile-025: `STRATA_HGEMM_SM60=3`, `STRATA_SELECT_SIMT=1`, `STRATA_TOPK_ACTIVE_ANY=1`,
+`STRATA_TOPK_STREAM=0`, `--prefill-pipe 1200`; the profile also makes the prompt buffers smaller (`--prefill`), measured in the ship record. A P100 falls from 1,328 to about 600 MHz near 80 C and then holds back the whole pipeline.
+
+### Known limits
+
+- `native_grouped_parity` fails 48 cases on a P100, all IQ3_S / IQ4_XS; v0.2.4 fails the same 48. Flash-Next does not use that pair.
+- Writing speed at temperature 1.0 moves with draft acceptance; no whole-model writing gain is proven.
 
 ## v0.2.4
 
