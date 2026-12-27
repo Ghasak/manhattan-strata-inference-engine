@@ -114,7 +114,9 @@ inline int i8_tile_two_blocks(int tm, std::size_t bytes2, std::size_t bytes3, st
 /// 0.83 -> 0.84, 0.82 -> 0.89; output hashes equal at every size.
 inline constexpr int64_t kI8hMinAvg = 160;
 /// The Tesla P100 FP32 form (tile code 6, src/kernels/cuda/i8p_pascal.cuh; bit-identical output) from this many entries a launch's expert has on average.
-inline constexpr int64_t kI8pMinAvg = 24;
+/// Tesla P100-16, one layer of Flash-Next's shape (IQ3_XXS / Q5_0), best dp4a tile / this form in ms: 512 tokens (10 rows an expert) 28.1 / 29.3, 768 (15) 33.9 / 30.0,
+/// 1,024 (20) 39.6 / 31.9, 2,048 (40) 67.0 / 44.3; the FP16 path: 2,048 126, 4,096 153 against 87, 8,192 224 against 154 (2026-12-27).
+inline constexpr int64_t kI8pMinAvg = 12;
 /// The Volta pick: tile 5 from kI8hMinAvg entries on average when the formats have it (`h_ok`), else the two-block tile of i8_tile_two_blocks.
 inline int i8_tile_volta(int two_block_tile, int64_t avg, bool h_ok) { return h_ok && avg >= kI8hMinAvg ? 5 : two_block_tile; }
 /// STRATA_I8_SM70 read as a state (1 / 0 / -1 not set): the Volta tile rule above and the global grid are on unless it is 0.
