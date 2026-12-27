@@ -320,7 +320,7 @@ void check(int gu, int dt, int64_t H, int64_t FF, cudaStream_t s, std::mt19937& 
     double worst = 0;
     // (tile code, shared-memory limit to pretend: 0 = the device's own).  Tile code 8 is variant B (128 entries); with a 48 KB limit (a Pascal card) the
     // call must fall to a tile that fits, or the format is unsupported there (then the pass is skipped).
-    for (const auto& tl : std::vector<std::pair<int, int>>{{2, 0}, {3, 0}, {4, 0}, {8, 0}, {8, 49152}, {4, 49152}}) {
+    for (const auto& tl : std::vector<std::pair<int, int>>{{2, 0}, {3, 0}, {4, 0}, {8, 0}, {8, 49152}, {4, 49152}, {7, 0}}) {
         const int tm = tl.first;
 #ifdef _WIN32
         _putenv_s("STRATA_I8_TM", std::to_string(tm).c_str());
@@ -349,6 +349,12 @@ void check(int gu, int dt, int64_t H, int64_t FF, cudaStream_t s, std::mt19937& 
                     const auto d8 = S.result(true, 0x7F, s);
                     set_env("STRATA_I8_N8", "0");
                     if (hash_bits(a) != hash_bits(d8)) { std::printf("  tm %d base %d: 8-entry slices (N8) changed the bits  FAIL\n", tm, base); fail = true; }
+                }
+                if (tm == 4) {   // tile code 6, the P100 FP32 form (another card falls back to tile 4): the same bits
+                    set_env("STRATA_I8_TM", "6");
+                    const auto p6 = S.result(true, 0x7F, s);
+                    set_env("STRATA_I8_TM", "4");
+                    if (hash_bits(a) != hash_bits(p6)) { std::printf("  tm 6 base %d: the P100 form changed the bits  FAIL\n", base); fail = true; }
                 }
                 std::vector<char> active((size_t) S.cap, 0);
                 for (int e = S.active_lo; e < S.active_hi; ++e) active[(size_t) S.dst_h[(size_t) e]] = 1;

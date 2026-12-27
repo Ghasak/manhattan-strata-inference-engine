@@ -1,0 +1,16 @@
+#!/usr/bin/env bash
+# dm-model flashnext | mistral | status - which model strata-nemochonk.service serves on :8091 (inside CT104). One symlink + restart; back to the old
+# profile if the new one does not come up. The unit's name is historic: the fork's front end runs either engine from the profile's `exe`.
+set -u
+ACT=/root/strata-router/active-nemochonk.json; UNIT=strata-nemochonk; P=/models-nvme/strata-router/production/profiles
+FLASHNEXT=$(ls -d $P/strata-profile-*-flashnext-* 2>/dev/null | sort | tail -1); MISTRAL=$(ls -d $P/strata-profile-*-c6-nemochonk-* 2>/dev/null | sort | tail -1)
+up() { local i p; for i in $(seq 1 200); do p=$(systemctl show -p MainPID --value $UNIT); curl -s -m 5 localhost:8091/health | grep -q '"loaded": true' && [ "$p" != 0 ] && return 0; sleep 3; done; return 1; }
+case "${1:-status}" in
+  flashnext) NEW=$FLASHNEXT/strata.json ;;
+  mistral) NEW=$MISTRAL/strata.json ;;
+  status) echo "$(systemctl is-active $UNIT) $(systemctl is-enabled $UNIT) $(readlink -f $ACT)"; curl -s -m 5 localhost:8091/health; echo; exit 0 ;;
+  *) echo "usage: dm-model flashnext | mistral | status" >&2; exit 64 ;;
+esac
+[ -f "$NEW" ] || { echo "no profile: $NEW" >&2; exit 2; }
+OLD=$(readlink -f $ACT); systemctl stop $UNIT; ln -sfn "$NEW" $ACT; t0=$(date +%s); systemctl start $UNIT
+if up; then echo "$1 ready in $(( $(date +%s) - t0 )) s: $NEW"; else echo "FAILED, back to $OLD" >&2; systemctl stop $UNIT; ln -sfn "$OLD" $ACT; systemctl start $UNIT; up; exit 1; fi

@@ -469,6 +469,71 @@ int check_tables() {
 }
 }  // namespace
 
+// --q6p100: the Tesla P100 Q6_K GEMV (q6k_p100.cuh) through native_mmvq against the CPU's double sums of the same q8_1 columns, and its time.
+// Run it once more with STRATA_Q6_P100=0 for the exact kernels' error and time.
+int q6_p100(cudaStream_t s) {
+    int bad = 0;
+    for (const Case& c : CASES) {
+        if (c.type != 14 || c.n_out > 20000) continue;
+        const std::size_t wb = native_mmvq_weight_bytes(14, c.n_in, c.n_out);
+        std::mt19937 rng(5u + (unsigned) c.n_out);
+        std::vector<uint8_t> w(wb);
+        for (auto& b : w) b = (uint8_t) (rng() & 0xff);
+        for (std::size_t b = 0; b < wb / 210; ++b) { const uint16_t h = sane_half(rng); std::memcpy(&w[b * 210 + 208], &h, 2); }
+        const int copies = (int) std::max<std::size_t>(1, ((std::size_t) 192 << 20) / wb);
+        std::vector<void*> dw((std::size_t) copies);
+        for (void*& d : dw) if (!ck(cudaMalloc(&d, wb), "malloc w") || !ck(cudaMemcpy(d, w.data(), wb, cudaMemcpyHostToDevice), "copy w")) return 1;
+        for (int T = 1; T <= 4; ++T) {
+            std::vector<float> x((std::size_t) T * c.n_in);
+            std::normal_distribution<float> nd(0.f, 1.f);
+            for (auto& v : x) v = nd(rng);
+            float *dx = nullptr, *dy = nullptr;
+            void* xq = nullptr;
+            const std::size_t qb = native_q8_1_bytes(c.n_in, T);
+            if (!ck(cudaMalloc((void**) &dx, x.size() * 4), "x") || !ck(cudaMalloc(&xq, qb), "xq") || !ck(cudaMalloc((void**) &dy, (std::size_t) T * c.n_out * 4), "y")) return 1;
+            ck(cudaMemcpy(dx, x.data(), x.size() * 4, cudaMemcpyHostToDevice), "copy x");
+            quantize_q8_1_rows(dx, T, c.n_in, xq, s);
+            native_mmvq(14, dw[0], xq, dy, c.n_in, c.n_out, T, s);
+            ck(cudaStreamSynchronize(s), "run");
+            std::vector<uint8_t> hq(qb);
+            std::vector<float> y((std::size_t) T * c.n_out);
+            ck(cudaMemcpy(hq.data(), xq, qb, cudaMemcpyDeviceToHost), "xq back");
+            ck(cudaMemcpy(y.data(), dy, y.size() * 4, cudaMemcpyDeviceToHost), "y back");
+            const auto half = [](const uint8_t* p) {
+                uint16_t h; std::memcpy(&h, p, 2);
+                const int e = (h >> 10) & 31, m = h & 1023;
+                return (h & 0x8000 ? -1.0 : 1.0) * (e == 0 ? std::ldexp((double) m, -24) : std::ldexp(1024.0 + m, e - 25));
+            };
+            double e2 = 0, r2 = 0;
+            for (int t = 0; t < T; ++t)
+                for (int r = 0; r < c.n_out; r += 7) {
+                    double sum = 0;
+                    for (int b = 0; b < c.n_in / 256; ++b) {
+                        const uint8_t* k = &w[((std::size_t) r * (c.n_in / 256) + b) * 210];
+                        const double d = half(k + 208);
+                        for (int i = 0; i < 256; ++i) {   // dequantize_row_q6_K
+                            const int h = i >> 7, j = i & 127, q = j >> 5, l = j & 31;
+                            const int lo = (k[64 * h + 32 * (q & 1) + l] >> (4 * (q >> 1))) & 15, hi = (k[128 + 32 * h + l] >> (2 * q)) & 3;
+                            const uint8_t* xb = &hq[((std::size_t) t * (c.n_in / 32) + b * 8 + (i >> 5)) * 36];
+                            sum += d * (double) (int8_t) k[192 + (i >> 4)] * (double) ((lo | (hi << 4)) - 32) * half(xb) * (double) (int8_t) xb[4 + (i & 31)];
+                        }
+                    }
+                    const double diff = sum - (double) y[(std::size_t) t * c.n_out + r];
+                    e2 += diff * diff; r2 += sum * sum;
+                }
+            const double rel = std::sqrt(e2 / r2);
+            const double us = time_us([&](int i) { native_mmvq(14, dw[(std::size_t) (i % copies)], xq, dy, c.n_in, c.n_out, T, s); }, 200, s, [] {});
+            const bool fail = !(rel < 1e-5);
+            bad += fail;
+            std::printf("Q6P100 %-26s T=%d rel %.2e %7.1f us %4.0f GB/s%s\n", c.name, T, rel, us, (double) wb / us / 1e3, fail ? "  FAIL" : "");
+            cudaFree(dx); cudaFree(xq); cudaFree(dy);
+        }
+        for (void* d : dw) cudaFree(d);
+    }
+    std::printf("q6p100: %s\n", bad ? "FAILED" : "all ok");
+    return bad ? 1 : 0;
+}
+
 int main(int argc, char** argv) {
     const bool bench = argc > 1 && std::string(argv[1]) == "--bench";
     const bool emit = bench && argc > 2 && std::string(argv[2]) == "--emit-table";
@@ -519,6 +584,7 @@ int main(int argc, char** argv) {
             (void) cudaFree(wu); (void) cudaFree(yu); (void) cudaFree(xu);
         }
     }
+    if (argc > 1 && std::string(argv[1]) == "--q6p100") return q6_p100(s);
     const char* only = std::getenv("MMVQ_IL_ONLY");   // 143-dense: only the cases whose name contains this
     for (const Case& c : CASES)
         if (only == nullptr || std::strstr(c.name, only) != nullptr) bad += run_case(c, bench, s);

@@ -4874,6 +4874,13 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
                                       rr_stats_ != nullptr ? rr_stats_ + (n <= 8 ? 4 : 0) : nullptr, cs);
             } catch (const std::exception& e) { err = "verify route-resident: " + std::string(e.what()); return false; }
         }
+        static const int ecap = [] {   // STRATA_VERIFY_ECAP=<picks a window>: 0 / unset off
+            const char* v = std::getenv("STRATA_VERIFY_ECAP");
+            const int c = v != nullptr ? std::atoi(v) : 0;
+            if (c > 0) std::fprintf(stderr, "strata verify: STRATA_VERIFY_ECAP=%d: a verify window keeps its first token's experts and the heaviest of its drafts' (changes the output)\n", c);
+            return c;
+        }();
+        if (ecap > 0 && n > 1) strata::kernels::verify_ecap(ids_ + tb * K, w_ + tb * K, n * (int) K, (int) K, ecap, cs);
         if (rs_on_ && G == 1 && n <= 16 && T <= 16)
             strata::kernels::route_marginal_stats(ids_ + tb * K, n, (int) K, rs_dev_ + ((size_t) T * (size_t) g.n_layers + (size_t) l) * 16, cs);
         if (tail_renorm_env && !layer_ar_here && !batch_rec_ && remote_opt_ == nullptr && hits_.d_res != nullptr &&

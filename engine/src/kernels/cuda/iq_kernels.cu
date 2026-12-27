@@ -1157,7 +1157,10 @@ inline int kq_split_env() noexcept {
     return env;
 }
 template<int TY> inline bool split_off() {
-    if constexpr (!kq_type<TY>) {
+    if constexpr (TY == 6) {   // Q5_0: STRATA_Q50_SPLIT=0 keeps the per-entry kernels
+        static const bool off = [] { const char* v = std::getenv("STRATA_Q50_SPLIT"); return v != nullptr && v[0] == '0'; }();
+        return off;
+    } else if constexpr (!kq_type<TY>) {
         return false;
     } else {
         const int env = kq_split_env();
@@ -1590,6 +1593,36 @@ template<> struct Split<20> {   // IQ4_NL
         sumi = ggml_cuda_dp4a(r.v[1].y, p1.y, sumi);
         const float d = r.dw * d8;
         return d * sumi;
+    }
+};
+template<> inline constexpr bool kSplit<6> = true;
+template<> struct Split<6> {   // Q5_0: the codes centred at load (code - 16 as int8), so an item's integer is vec_dot_q5_0_q8_1's sumi - 16 sumu
+    struct W { int2 v[2]; float dw; };
+    __device__ __forceinline__ static int centre(uint32_t c) { return (int) (((c | 0x80808080u) - 0x10101010u) ^ 0x80808080u); }
+    template<bool STAGE_GRID = false>
+    __device__ static W load(const void* __restrict__ vbq, int kbx, int iqs, const uint32_t* __restrict__ = nullptr) {
+        const block_q5_0* b = (const block_q5_0*) vbq + kbx;
+        const uint32_t qh = (uint32_t) get_int_b2(b->qh, 0);
+        W r;
+#pragma unroll
+        for (int l = 0; l < 2; ++l) {
+            const uint32_t vl = (uint32_t) get_int_b2(b->qs, iqs + l), h0 = qh >> (4 * (iqs + l)), h1 = h0 >> 16;
+            const auto hi = [](uint32_t h) { return ((h << 4) & 0x10u) | ((h << 11) & 0x1000u) | ((h << 18) & 0x100000u) | ((h << 25) & 0x10000000u); };
+            r.v[l].x = centre((vl & 0x0F0F0F0Fu) | hi(h0));
+            r.v[l].y = centre(((vl >> 4) & 0x0F0F0F0Fu) | hi(h1));
+        }
+        r.dw = __half2float(b->d);
+        return r;
+    }
+    __device__ static float apply(const W& r, const block_q8_1* __restrict__ bq8_1, int iqs) {
+        const int* q8 = (const int*) bq8_1->qs + iqs;
+        int sumi = 0;
+#pragma unroll
+        for (int l = 0; l < 2; ++l) {
+            sumi = ggml_cuda_dp4a(r.v[l].x, q8[l + 0], sumi);
+            sumi = ggml_cuda_dp4a(r.v[l].y, q8[l + 4], sumi);
+        }
+        return r.dw * __low2float(bq8_1->ds) * (float) sumi;
     }
 };
 template<> inline constexpr bool kSplit<23> = true;
@@ -3013,7 +3046,7 @@ __global__ void __launch_bounds__(256) native_down_multi_kernel(const unsigned l
             return;
         }
     } else
-    if constexpr (SUB_DOWN && (TD == 20 || TD == 40)) {   // IQ4_NL (K 40) and NVFP4 (K 20): 8-lane rows
+    if constexpr (SUB_DOWN && (TD == 20 || TD == 40 || TD == 6)) {   // IQ4_NL, Q5_0 (K 40) and NVFP4 (K 20): 8-lane rows
         if (hb == 20) {
             const int r = blockIdx.x * 32 + (threadIdx.x >> 3);
             const int t = threadIdx.x & 7;
@@ -7382,7 +7415,7 @@ __global__ void __launch_bounds__(NT) native_down_lds_kernel(const unsigned long
                             return;
                         }
                     }
-                    if constexpr (kSplit<TD> && (TD == 20)) {
+                    if constexpr (kSplit<TD> && (TD == 20 || TD == 6)) {
                         if (n_items == 40) {
                             int off[NTC];
 #pragma unroll
@@ -8752,6 +8785,18 @@ I8Volta i8_volta() {
     return per[dev];
 #endif
 }
+// The P100 form (tile code 6, i8p_pascal.cuh): on a compute capability 6.0 card unless STRATA_I8_P100=0
+bool i8_p100_on() {
+#if defined(__HIPCC__)
+    return false;
+#else
+    static const bool want = strata::kernels::i8_switch_parse(std::getenv("STRATA_I8_P100")) != 0;
+    int dev = 0, major = 0, minor = 0;
+    return want && cudaGetDevice(&dev) == cudaSuccess &&
+           cudaDeviceGetAttribute(&major, cudaDevAttrComputeCapabilityMajor, dev) == cudaSuccess &&
+           cudaDeviceGetAttribute(&minor, cudaDevAttrComputeCapabilityMinor, dev) == cudaSuccess && major == 6 && minor == 0;
+#endif
+}
 }  // namespace
 
 void native_grouped_set_v1(bool v1) { g_grouped_v1 = v1; }
@@ -8784,6 +8829,7 @@ void native_expert_i8_set_mmq_free() noexcept { g_i8_mmq_free.store(true, std::m
 // card and a HIP card: false (no size limit).
 bool native_expert_i8_floor_gated() noexcept {
     if (i8_switch_raw() != -1 || !g_i8_mmq_free.load(std::memory_order_relaxed)) return false;   // before any device query
+    if (i8_p100_on()) return false;   // the rule was measured on the emulated dp4a kernels; the P100 form beats the FP16 path
 #if !defined(__HIPCC__)
     int dev = 0, major = 0, minor = 0;
     if (cudaGetDevice(&dev) != cudaSuccess) return false;
@@ -8888,13 +8934,19 @@ void native_expert_i8(const NativeExpertLayout& L, const unsigned long long* grp
     // tile 5: the Volta tensor-core form (i8h_volta.cuh; bit-identical output), on a compute capability 7.0 card for the formats it covers
 #if defined(__HIPCC__)
     const bool h_ok = false;   // (i8h_volta.cuh is CUDA only: i8_volta() is off on HIP)
+    const bool p_ok = false;
 #else
-    const bool h_ok = vo.on && i8h_type(L.gu_type) && i8h_type(L.d_type) && L.n_ff % 32 == 0 && L.n_embd % 64 == 0;
+    const bool hp_types = i8h_type(L.gu_type) && i8h_type(L.d_type) && L.n_ff % 32 == 0 && L.n_embd % 64 == 0;
+    const bool h_ok = vo.on && hp_types;
+    const bool p_ok = hp_types && i8_p100_on();   // tile 6: the P100 form (i8p_pascal.cuh; bit-identical output)
 #endif
-    if (tm == 5 && !h_ok) tm = 4;
+    const bool q_ok = p_ok && L.n_ff % 64 == 0 && L.n_embd % 128 == 0;   // tile 7: the P100 FP16 form (i8p_half2.cuh; FP16 rounding)
+    if ((tm == 5 && !h_ok) || (tm == 6 && !p_ok) || (tm == 7 && !q_ok)) tm = 4;
+    static const bool half2 = strata::kernels::i8_switch_parse(std::getenv("STRATA_I8_HALF2")) == 1;
+    if (p_ok && !tm_set && avg >= kI8pMinAvg) tm = half2 && q_ok ? 7 : 6;
     const bool rdna23_t8 = strata::core::rdna23_active() && b_ok &&
                            i8_smem_bytes(L.gu_type, L.d_type, 8) <= i8_smem_limit();
-    if (tm != 5) tm = tm <= 2 ? 2 : tm == 3 ? 3 : tm >= 8 && b_ok && ((i8_tile8_type(L.gu_type) && i8_tile8_type(L.d_type)) || rdna23_t8) ? 8 : 4;
+    if (tm < 5 || tm > 7) tm = tm <= 2 ? 2 : tm == 3 ? 3 : tm >= 8 && b_ok && ((i8_tile8_type(L.gu_type) && i8_tile8_type(L.d_type)) || rdna23_t8) ? 8 : 4;
     // Volta (i8_expert_rule.hpp, i8_tile_two_blocks): the big-grid formats read their grid from global memory, and the pick is lowered to the largest tile that keeps two blocks
     // per multiprocessor (a tile set by STRATA_I8_TM is kept; STRATA_I8_SM70=0 turns both off)
     bool gg = vo.on && i8_gg_type(L.gu_type);
@@ -8905,7 +8957,7 @@ void native_expert_i8(const NativeExpertLayout& L, const unsigned long long* grp
     const auto fitting_tile = [&](bool global_grid) {
         int t = tm;
         while (t > 2 && i8_smem_bytes(L.gu_type, L.d_type, t, global_grid) > smem_limit)
-            t = t == 8 || t == 5 ? 4 : t - 1;
+            t = t >= 5 ? 4 : t - 1;
         return t;
     };
     const int stock_tile = fitting_tile(gg);
@@ -8921,7 +8973,7 @@ void native_expert_i8(const NativeExpertLayout& L, const unsigned long long* grp
     } else {
         tm = stock_tile;
     }
-    const int bm = tm == 8 ? 128 : tm == 5 ? 64 : 16 * tm;
+    const int bm = tm == 8 ? 128 : tm >= 5 ? 64 : 16 * tm;
     i8_tiles_kernel<<<1, 256, 0, s>>>(grp_start, n_groups, bm, tile_off);
     I8Args a{grp_ptr, grp_start, n_groups, tile_off, ent_tok, ent_dst, (const block_q8_1*) x_q8_1, hq, out, L,
              cap_entries / bm + cap_groups, i8_env_int("STRATA_I8_BISECT", 0), i8_n8_takes(i8_switch_parse(std::getenv("STRATA_I8_N8")), tm), gg};   // 8-entry slices: tile 2 by default, 2-4 with STRATA_I8_N8=1, none with 0
@@ -10020,7 +10072,7 @@ void native_expert_grouped(const NativeExpertLayout& L, const unsigned long long
     const bool tq_sub8 = (L.d_type == 144 || L.d_type == 146) && !g_old_kernels && !g_no_sub16_gu && L.n_ff == 640 && (tq_stage_on() || tq_sub8_on());   // the trellis down rows as 8-lane rows
     // iq_sub64_d: the IQ types' 16-call down rows at FF 512 as 8-lane rows (launch_down's NV16_SUB8 kernel), 32 a block
     const int d_rows = iq_sub64_d(L) ? 32 :
-                       (!g_old_kernels && !g_no_sub16_gu && L.n_ff == 640) ? (L.d_type == 20 || L.d_type == 40 || tq_sub8 ? 32 : (L.d_type == 42 ? 16 : 8)) : 8;
+                       (!g_old_kernels && !g_no_sub16_gu && L.n_ff == 640) ? (L.d_type == 20 || L.d_type == 40 || (L.d_type == 6 && !split_off<6>()) || tq_sub8 ? 32 : (L.d_type == 42 ? 16 : 8)) : 8;
     const int tq_ch = tq_sub8 ? tq_row_chunks() : 1;   // the staged trellis down kernel takes this many 32-row chunks a block
     const dim3 gd((unsigned) (((L.n_embd + d_rows - 1) / d_rows + tq_ch - 1) / tq_ch), (unsigned) gy);
 #if STRATA_DOWN_WS_BUILT
@@ -10044,7 +10096,7 @@ void native_expert_grouped(const NativeExpertLayout& L, const unsigned long long
 #ifdef STRATA_Q6K_EXPERTS
                               L.d_type == 14 ||
 #endif
-                              L.d_type == 16 || L.d_type == 17 || L.d_type == 18 || L.d_type == 21 ||
+                              (L.d_type == 6 && !split_off<6>()) || L.d_type == 16 || L.d_type == 17 || L.d_type == 18 || L.d_type == 21 ||
                               L.d_type == 22 || L.d_type == 23 ||
                               L.d_type == 42 || L.d_type == 40 || (L.d_type == 20 && !gfx1151_exp8(dev_d)));
     if ((em0d == 7 || em0d == 8) && lds_down_ok) {
@@ -10159,6 +10211,7 @@ void native_expert_grouped(const NativeExpertLayout& L, const unsigned long long
 #define STRATA_DOWN_LDS_IQ(T) STRATA_DOWN_LDS_PDL(T)
 #endif
         switch (L.d_type) {
+            case 6:  STRATA_DOWN_LDS_PDL(6); break;
             case 8:  if (halo_sub512) STRATA_DOWN_LDS_PDL_H(8); else STRATA_DOWN_LDS_PDL(8); break;
             case 10: if (kqp_sub8) STRATA_DOWN_LDS_PDL_S8(10); else STRATA_DOWN_LDS_PDL(10); break;
             case 11: if (kqp_sub8) STRATA_DOWN_LDS_PDL_S8(11); else STRATA_DOWN_LDS_PDL(11); break;
