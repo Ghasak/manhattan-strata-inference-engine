@@ -3,9 +3,11 @@
 
     python3 tools/manhattan/figures/make_figures.py
 
-Plain SVG (no dependencies) so GitHub shows them in README.md through <picture> (light / dark). Numbers come from
-docs/manhattan/RELEASES.md (v0.2.0); update DATA below when a release changes them, then re-run.
-Chart colors: the validated categorical pair (blue / orange), checked with the dataviz validator for both surfaces.
+Plain SVG (no dependencies) so GitHub shows them in README.md through <picture> (light / dark). Figures 1–4 use
+DATA / CARDS (v0.2.0, docs/manhattan/RELEASES.md); figures 5–8 use FLASHNEXT (v0.3.0). Update them when a release
+changes the numbers, then re-run.
+Chart colors: the validated categorical pair (blue / orange), checked with the dataviz validator for both surfaces;
+figure 8 adds the third Okabe-Ito-safe hue (teal) and labels every bar, so color is never the only cue.
 """
 from __future__ import annotations
 
@@ -190,7 +192,137 @@ def fig_speed(theme: str):
     s.save("fig4-speed", theme)
 
 
+FLASHNEXT = {  # v0.3.0, 4 Tesla P100 + 2 Tesla V100 (figures 5–8)
+    "sizes": ["758 tokens", "28.5k tokens", "98k tokens"],
+    "pp": {"v030": [456, 2145, 2610], "old": [360, 1266, 1684]},
+    "ttft": {"v030": [1.68, 13.36, 37.77], "old": [2.12, 22.60, 58.50]},
+    "steps": [
+        ("Step 1 — old engine", "v0.2.4 code, old settings", 1684),
+        ("Step 2 — P100 FP16 expert tiles", "plus fast dense math and faster selection", 2454),
+        ("Step 3 — smaller prompt buffers", "plus the Q6_K kernel", 2610),
+    ],
+    "kernel": {
+        "sizes": ["2,048 tokens", "4,096 tokens", "8,192 tokens"],
+        "old": [125.9, 153.4, 223.7],
+        "fp32": [44.3, 87.1, 154.2],
+        "fp16": [27.7, 53.0, 92.9],
+    },
+}
+COND = ["4 Tesla P100 + 2 Tesla V100 · medians (6 short runs, 2 long runs) · temperature 1.0, 256 output tokens",
+        "cards at 60 °C or less before each long read"]
+
+
+def _legend(s: Svg, y, items, x=20):
+    for col, label in items:
+        s.parts.append(f'<rect x="{x}" y="{y - 13}" width="14" height="14" rx="3" fill="{col}"/>')
+        s.text(x + 22, y, label, 13, 400, anchor="start")
+        x += 22 + round(len(label) * 7.0) + 32
+
+
+def _axis(s: Svg, t: dict, x0, y0, pw, ph, vmax, ticks, tick_fmt):
+    base = y0 + ph
+    for v in ticks:
+        gy = base - ph * v / vmax
+        s.line(x0, gy, x0 + pw, gy, t["grid"], 1)
+        s.text(x0 - 8, gy + 4, tick_fmt.format(v), 12, 400, t["ink2"], "end")
+    s.line(x0, base, x0 + pw, base, t["ink2"], 1.2)
+    return base
+
+
+def _bars(s: Svg, t: dict, x0, y0, pw, ph, vmax, ticks, tick_fmt, val_fmt, groups, cols, bar_w=46, gap=8):
+    base = _axis(s, t, x0, y0, pw, ph, vmax, ticks, tick_fmt)
+    gw = pw / len(groups)
+    total = len(cols) * bar_w + (len(cols) - 1) * gap
+    for g, (label, vals, note) in enumerate(groups):
+        cx = x0 + gw * (g + 0.5)
+        for i, v in enumerate(vals):
+            bx = cx - total / 2 + i * (bar_w + gap)
+            bh = ph * v / vmax
+            s.parts.append(f'<rect x="{bx:.1f}" y="{base - bh:.1f}" width="{bar_w}" height="{bh:.1f}" rx="2" fill="{cols[i]}"/>')
+            s.text(bx + bar_w / 2, base - bh - 6, val_fmt.format(v), 12, 600)
+        s.text(cx, base + 20, label, 12, 400, t["ink2"])
+        if note:
+            s.text(cx, base + 38, note, 13, 600)
+
+
+def _caption(s: Svg, t: dict, y, lines):
+    for i, ln in enumerate(lines):
+        s.text(470, y + 18 * i, ln, 12, 400, t["ink2"])
+
+
+def fig_flashnext_prompt(theme: str):
+    t = THEMES[theme]
+    s = Svg(940, 404, t, "Prompt reading speed of Qwen3.8-Flash-Next at 758, 28.5k and 98k tokens: old engine vs v0.3.0")
+    s.text(20, 26, "Figure 5 — Qwen3.8-Flash-Next prompt reading speed, old vs v0.3.0 (tokens/s, higher is better)",
+           13, 600, t["ink2"], "start")
+    _legend(s, 56, [(t["s1"], "v0.3.0 — shipped"), (t["s2"], "Old — v0.2.4 code, old settings")])
+    old, new = FLASHNEXT["pp"]["old"], FLASHNEXT["pp"]["v030"]
+    gains = [round((n / o - 1) * 100) for n, o in zip(new, old)]
+    assert gains == [27, 69, 55], gains
+    groups = [(size, [new[i], old[i]], f"+{gains[i]} % faster") for i, size in enumerate(FLASHNEXT["sizes"])]
+    _bars(s, t, 64, 104, 852, 210, 3000, [0, 1000, 2000, 3000], "{:,.0f}", "{:,.0f}", groups, [t["s1"], t["s2"]])
+    _caption(s, t, 374, COND)
+    s.save("fig5-flashnext-prompt", theme)
+
+
+def fig_flashnext_ttft(theme: str):
+    t = THEMES[theme]
+    s = Svg(940, 404, t, "Time to first token of Qwen3.8-Flash-Next at 758, 28.5k and 98k tokens: old engine vs v0.3.0")
+    s.text(20, 26, "Figure 6 — Qwen3.8-Flash-Next time to first token, old vs v0.3.0 (seconds, lower is better)",
+           13, 600, t["ink2"], "start")
+    _legend(s, 56, [(t["s1"], "v0.3.0 — shipped"), (t["s2"], "Old — v0.2.4 code, old settings")])
+    old, new = FLASHNEXT["ttft"]["old"], FLASHNEXT["ttft"]["v030"]
+    gains = [round((n - o) / o * 100) for n, o in zip(new, old)]
+    assert gains == [-21, -41, -35], gains
+    groups = [(size, [new[i], old[i]], f"−{abs(gains[i])} % time") for i, size in enumerate(FLASHNEXT["sizes"])]
+    _bars(s, t, 64, 104, 852, 210, 60, [0, 15, 30, 45, 60], "{:g}", "{:.2f}", groups, [t["s1"], t["s2"]])
+    _caption(s, t, 374, COND)
+    s.save("fig6-flashnext-ttft", theme)
+
+
+def fig_flashnext_steps(theme: str):
+    t = THEMES[theme]
+    s = Svg(940, 416, t, "How Qwen3.8-Flash-Next 98k-token prompt read speed grew in steps: 1,684, 2,454, 2,610 tokens per second")
+    s.text(20, 26, "Figure 7 — 98k-token prompt read speed: how the steps add up (tokens/s, higher is better)",
+           13, 600, t["ink2"], "start")
+    x0, y0, pw, ph, vmax = 64, 104, 852, 210, 3000
+    base = _axis(s, t, x0, y0, pw, ph, vmax, [0, 1000, 2000, 3000], "{:,.0f}")
+    steps = FLASHNEXT["steps"]
+    gw = pw / len(steps)
+    for i, (name, detail, val) in enumerate(steps):
+        cx = x0 + gw * (i + 0.5)
+        bh = ph * val / vmax
+        col = t["s2"] if i == 0 else t["s1"]
+        s.parts.append(f'<rect x="{cx - 60:.1f}" y="{base - bh:.1f}" width="120" height="{bh:.1f}" rx="2" fill="{col}"/>')
+        s.text(cx, base - bh - 8, f"{val:,}", 14, 600)
+        s.text(cx, base + 22, name, 13, 600)
+        s.text(cx, base + 40, detail, 12, 400, t["ink2"])
+        if i:
+            gain = round((val / steps[i - 1][2] - 1) * 100)
+            gx = x0 + gw * i
+            s.line(gx - 60, 220, gx + 60, 220, t["ink2"], 2, arrow=True)
+            s.text(gx, 212, f"+{gain} %", 13, 600)
+    assert [round((steps[i][2] / steps[i - 1][2] - 1) * 100) for i in (1, 2)] == [46, 6]
+    _caption(s, t, 386, [COND[0], f"{COND[1]} · each step bundles several changes"])
+    s.save("fig7-flashnext-steps", theme)
+
+
+def fig_p100_kernel(theme: str):
+    t = THEMES[theme]
+    s = Svg(940, 404, t, "Prompt-expert time of one layer on a P100, IQ3_XXS / Q5_0, at 2,048, 4,096 and 8,192 tokens: old FP16 + cuBLAS path 125.9, 153.4, 223.7 ms; FP32 tiles 44.3, 87.1, 154.2 ms; FP16 tiles 27.7, 53.0, 92.9 ms")
+    s.text(20, 26, "Figure 8 — P100 prompt-expert time, one layer, IQ3_XXS / Q5_0 (milliseconds, lower is better)",
+           13, 600, t["ink2"], "start")
+    _legend(s, 56, [(t["s2"], "Old — FP16 + cuBLAS path"), (t["s3"], "FP32 tiles"), (t["s1"], "FP16 tiles")])
+    k = FLASHNEXT["kernel"]
+    groups = [(size, [k["old"][i], k["fp32"][i], k["fp16"][i]], None) for i, size in enumerate(k["sizes"])]
+    _bars(s, t, 64, 104, 852, 220, 250, [0, 50, 100, 150, 200, 250], "{:g}", "{:.1f}", groups,
+          [t["s2"], t["s3"], t["s1"]], bar_w=48)
+    _caption(s, t, 378, ["One layer's prompt experts on a P100, IQ3_XXS / Q5_0; lower is better"])
+    s.save("fig8-p100-expert-kernel", theme)
+
+
 if __name__ == "__main__":
     for th in THEMES:
         fig_system(th); fig_gpus(th); fig_gitflow(th); fig_speed(th)
+        fig_flashnext_prompt(th); fig_flashnext_ttft(th); fig_flashnext_steps(th); fig_p100_kernel(th)
     print(f"wrote {len(list(OUT.glob('*.svg')))} SVG files to {OUT}")

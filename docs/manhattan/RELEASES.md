@@ -11,15 +11,24 @@ format. The upstream base is recorded in every row.
 
 | Version | Date | Upstream base | Model(s) | Headline | Enhancements | Rig build / profile | Status |
 |---|---|---|---|---|---|---|---|
-| [v0.3.0](#v030) | 2026-12-28 | Strata v0.2.41 (`b931c306`) | Qwen3.8-Flash-Next UD-IQ4_XS (main engine) + NemoChonk-Nano-95B-A7B (unchanged) | Flash-Next prompts on P100: FP16 / FP32 expert tiles; Q5_0 and Q6_K decode kernels; one build with both engines | E-024 … E-028 | build-023 / profile-025 | released |
-| [v0.2.4](#v024) | 2026-12-25 | Strata v0.2.41 (`b931c306`) | NemoChonk-Nano-95B-A7B (Mistral 5 Nano) | Copy (lookup) drafts behind a measured cost gate, on by default with MTP | E-023 | build-022 / profile-024 | released (ship pending) |
-| [v0.2.3](#v023) | 2026-12-25 | Strata v0.2.41 (`b931c306`) | NemoChonk-Nano-95B-A7B (Mistral 5 Nano) | Hotfix: image chats use whole-segment pipelined prefill; 1M context | E-022 | build-021 / profile-023 | **live** (since 2026-12-25 18:18 JST) |
-| [v0.2.1](#v021) | 2026-12-25 | Strata v0.2.41 (`b931c306`) | NemoChonk-Nano-95B-A7B (Mistral 5 Nano) | Hotfix: fast image encoding (GPU patch embed / merger / encoder blocks, parallel per-card encode, image cache) | E-021 | build-019 / profile-021 | superseded by v0.2.3 (rollback) |
+| [v0.3.1](#v031) | 2026-12-28 | Strata v0.2.41 (`b931c306`) | as v0.3.0 | Documents, README speed figures, all-core builds; no engine change | — | none (the rig runs v0.3.0) | released |
+| [v0.3.0](#v030) | 2026-12-28 | Strata v0.2.41 (`b931c306`) | Qwen3.8-Flash-Next UD-IQ4_XS (main engine) + NemoChonk-Nano-95B-A7B (unchanged) | Flash-Next prompts on P100: FP16 / FP32 expert tiles; Q5_0 and Q6_K decode kernels; one build with both engines | E-024 … E-028 | build-023 / profile-025 | **live** (since 2026-12-28 00:57 JST) |
+| [v0.2.4](#v024) | 2026-12-25 | Strata v0.2.41 (`b931c306`) | NemoChonk-Nano-95B-A7B (Mistral 5 Nano) | Copy (lookup) drafts behind a measured cost gate, on by default with MTP | E-023 | build-022 / profile-024 | rollback (since 2026-12-28) |
+| [v0.2.3](#v023) | 2026-12-25 | Strata v0.2.41 (`b931c306`) | NemoChonk-Nano-95B-A7B (Mistral 5 Nano) | Hotfix: image chats use whole-segment pipelined prefill; 1M context | E-022 | build-021 / profile-023 | superseded by v0.2.4 |
+| [v0.2.1](#v021) | 2026-12-25 | Strata v0.2.41 (`b931c306`) | NemoChonk-Nano-95B-A7B (Mistral 5 Nano) | Hotfix: fast image encoding (GPU patch embed / merger / encoder blocks, parallel per-card encode, image cache) | E-021 | build-019 / profile-021 | superseded by v0.2.3 |
 | [v0.2.0](#v020) | 2026-12-25 | Strata v0.2.41 (`b931c306`) | NemoChonk-Nano-95B-A7B (Mistral 5 Nano) | Faster decode (W2 column layout, Q8_0 down projections) and long prompts (sampled top-k, sparse MQA, re-fitted pipe) | E-016 … E-020 | build-018 / profile-020 | superseded (second rollback) |
 | [v0.1.0](#v010) | 2026-12-25 | Strata v0.2.41 (`b931c306`) | NemoChonk-Nano-95B-A7B (Mistral 5 Nano) | Faster prompts (tiled expert + indexer kernels) and decode (draft-word list) | E-013 … E-015 | build-017 (built, not run live) | released |
-| [v0.0.1](#v001) | 2026-12-24 | Strata v0.2.41 (`b931c306`) | NemoChonk-Nano-95B-A7B (Mistral 5 Nano) | First release: 6-card P100 + V100 support for the nc engine | E-001 … E-012 | build-016 / profile-019 | rollback |
+| [v0.0.1](#v001) | 2026-12-24 | Strata v0.2.41 (`b931c306`) | NemoChonk-Nano-95B-A7B (Mistral 5 Nano) | First release: 6-card P100 + V100 support for the nc engine | E-001 … E-012 | build-016 / profile-019 | superseded |
 
 ---
+
+## v0.3.1
+
+*2026-12-28 · tag `manhattan-v0.3.1` · release from `develop` (`release/v0.3.1`) · upstream base Strata v0.2.41 (`b931c306`).*
+
+No file under `engine/` or `terminal/` differs from v0.3.0, so the rig keeps running build-023. README and guides describe v0.3.0, with
+figures 5 to 8; `build-all.sh` uses all CPU cores and compiles the sm_60 and sm_70 passes of a file in parallel (`nvcc --threads 2`; this
+flag has not been used for a full build yet).
 
 ## v0.3.0
 
@@ -50,7 +59,32 @@ nc (Mistral) engine or of the front end differs from v0.2.4.
 | 98,282 (n = 2) | 1,684 tok/s, 58.5 s | 2,454 tok/s, 40.2 s | +46 % |
 
 Switches that already existed and are now set in profile-025: `STRATA_HGEMM_SM60=3`, `STRATA_SELECT_SIMT=1`, `STRATA_TOPK_ACTIVE_ANY=1`,
-`STRATA_TOPK_STREAM=0`, `--prefill-pipe 1200`; the profile also makes the prompt buffers smaller (`--prefill`), measured in the ship record. A P100 falls from 1,328 to about 600 MHz near 80 C and then holds back the whole pipeline.
+`STRATA_TOPK_STREAM=0`, `--prefill-pipe 1200`; the profile also makes the prompt buffers smaller (`--prefill`), measured in the shipped table below. A P100 falls from 1,328 to about 600 MHz near 80 C and then holds back the whole pipeline.
+
+### Shipped speeds (MEASURED, server, test port, temp 1.0 / top_p 0.95, 256 out, medians; cards at 60 C or less before each long read)
+
+Shipped settings of profile-025, all kernels on (E-024 … E-027): `--prefill 3072`, `--prefill-pipe 1200`, `STRATA_HGEMM_SM60=3`,
+`STRATA_SELECT_SIMT=1`, `STRATA_TOPK_ACTIVE_ANY=1`, `STRATA_TOPK_STREAM=0`, `STRATA_I8_HALF2=1`. Old arm: v0.2.4 code with the old settings.
+
+| Prompt tokens | v0.2.4 code, old settings | v0.3.0 code, shipped settings | Gain |
+|---|---|---|---|
+| 758 (n = 6, median) | 360 tok/s, TTFT 2.12 s | **456 tok/s**, **1.68 s** | +27 % PP, −21 % TTFT |
+| 28,545 (n = 2) | 1,266 tok/s, 22.60 s | **2,145 tok/s**, **13.36 s** | +69 % PP, −41 % TTFT |
+| 98,283 (n = 2) | 1,684 tok/s, 58.50 s | **2,610 tok/s**, **37.77 s** | +55 % PP, −35 % TTFT |
+
+Prompt sizes as printed by the bench; the old arm read 756 / 28,543 / 98,281 tokens. 2048-token prompt buffers (`--prefill 2048`, arm-cap2k)
+were faster at 28k (2,207 tok/s, 12.99 s) and slower at 98k (2,521 tok/s, 39.10 s): not chosen. Writing speed at temperature 1.0 moves
+with draft acceptance and has no proven whole-model gain; E-026 and E-027 are micro-benchmarked kernel wins only.
+
+### Ship (2026-12-28)
+
+- **Live since 2026-12-28 00:57:52 JST** as build-023 / profile-025 on the rig: **Qwen3.8-Flash-Next UD-IQ4_XS** on the main `strata`
+  engine, 4 × P100 + 2 × V100, context 262,144, one writer with 20 parked chats in RAM (100 GiB, parked from 1,024 tokens).
+- Shipped settings: `--prefill 3072`, `--prefill-pipe 1200`, `STRATA_HGEMM_SM60=3`, `STRATA_SELECT_SIMT=1`, `STRATA_TOPK_ACTIVE_ANY=1`,
+  `STRATA_TOPK_STREAM=0`, `STRATA_I8_HALF2=1`.
+- `bin/strata` of build-023 comes from commit `55c0f087b`, whose `engine/` folder equals the tag `manhattan-v0.3.0` (`be20e6c0b`).
+- 20-chat parking test on the live engine: 20 of 20 passed (return TTFT median 0.62 s, first read 2.47 s). Answer check: 8 of 8.
+- Rollback: `dm-model mistral` (profile-024 on build-022, v0.2.4).
 
 ### Known limits
 
