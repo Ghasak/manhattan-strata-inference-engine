@@ -16,6 +16,7 @@ expect fail branch release/v01.0.0;   expect fail branch foo/bar;          expec
 expect ok   pr feature/x develop;     expect fail pr feature/x master;     expect fail pr develop master
 expect ok   pr "release/$V" master;   expect ok   pr "release/$V" develop; expect ok   pr "hotfix/$V" master
 expect fail pr release/v9.9.9 master; expect fail pr feature/x upstream-main; expect ok pr feature/y feature/x
+expect ok   pr feature/upstream-v0.2.44 develop; expect fail pr feature/upstream-v9.9.9 develop
 expect fail pr master develop;        expect fail pr feature/x main
 echo "gitflow self-test: $pass passed, $bad wrong"
 [ "$bad" -eq 0 ]

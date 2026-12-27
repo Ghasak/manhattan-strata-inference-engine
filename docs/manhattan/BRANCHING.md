@@ -29,6 +29,7 @@ feature and release stays visible in the history, as in the model.
 | GitHub ruleset on `master` and `develop` | changes only by pull request · required check **`gitflow-guard`** · no force push · no deletion |
 | GitHub ruleset on tags `v*` and `manhattan-v*` | release tags cannot be moved or deleted |
 | Workflow `.github/workflows/manhattan-gitflow.yml` (job `gitflow-guard`) | runs `tools/gitflow/check.sh pr <head> <base>`: branch names follow the table; only `release/*` / `hotfix/*` into `master`; only `feature/*`, `release/*`, `hotfix/*` into `develop`; a release or hotfix must match `MANHATTAN_VERSION` and have its row + section in `RELEASES.md` |
+| The same check, for `feature/upstream-vX.Y.Z` | [UPSTREAM_SYNC.md](UPSTREAM_SYNC.md) must have a finished `## vX.Y.Z` entry (no `TODO`) |
 | Local hook `tools/gitflow/hooks/pre-commit` | no direct commits on `master`, `develop` or `upstream-main`; branch names follow the table |
 | Upstream workflows (`.github/workflows/*` from Strata) | disabled in this repository's settings, so they never run here; the files stay unchanged for clean upstream merges |
 
@@ -71,7 +72,7 @@ git fetch upstream --tags
 git push origin upstream/main:upstream-main          # mirror only, never a pull request
 ```
 
-Taking a new upstream release into our code is a feature: see [MAINTAINING.md](MAINTAINING.md) §3.
+Taking a new upstream release into our code is a feature: see [UPSTREAM_SYNC.md](UPSTREAM_SYNC.md).
 
 > **Tag names.** The fork carries upstream's own tags `v0.1.0` … `v0.2.41`. Our release numbers start again at 0.x, so
 > from v0.1.0 our release tags use the prefix `manhattan-` (`manhattan-v0.1.0`); `v0.0.1` did not collide and stays.

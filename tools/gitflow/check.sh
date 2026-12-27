@@ -26,6 +26,12 @@ release_ready() {   # $1 = vX.Y.Z: MANHATTAN_VERSION and the release tracker mus
   grep -qE "^\| \[?$re\]?[ (|]" "$RELEASES" || fail "docs/manhattan/RELEASES.md tracker table has no row for $v"
 }
 
+sync_logged() {   # $1 = upstream tag: the sync log has a finished entry
+  local log="$ROOT/docs/manhattan/UPSTREAM_SYNC.md"
+  grep -qxF "## $1" "$log" || fail "docs/manhattan/UPSTREAM_SYNC.md has no '## $1' entry (tools/manhattan/upstream-sync.sh log)"
+  ! sed -n '/^<!-- entries -->/,$p' "$log" | grep -q TODO || fail "docs/manhattan/UPSTREAM_SYNC.md still has a TODO"
+}
+
 case "${1:-}" in
   branch)
     branch_ok "${2:?branch name}" || fail "'$2' is not a git-flow name: master | develop | upstream-main | feature/<name> | release/vX.Y.Z | hotfix/vX.Y.Z"
@@ -41,6 +47,7 @@ case "${1:-}" in
       develop)
         [[ "$head" =~ ^(feature/|release/|hotfix/) ]] || fail "only feature/*, release/* or hotfix/* may merge into develop (got '$head')"
         if [[ "$head" =~ ^(release|hotfix)/($SEMVER)$ ]]; then release_ready "${BASH_REMATCH[2]}"; fi
+        if [[ "$head" =~ ^feature/upstream-(v[0-9.]+)$ ]]; then sync_logged "${BASH_REMATCH[1]}"; fi
         ;;
       upstream-main)
         fail "upstream-main mirrors Niko1221/Strata main; update it with 'git push origin upstream/main:upstream-main', never by pull request"
