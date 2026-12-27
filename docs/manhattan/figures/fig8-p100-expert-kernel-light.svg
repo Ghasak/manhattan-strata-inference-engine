@@ -1,0 +1,47 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="940" height="404" viewBox="0 0 940 404" role="img" aria-label="Prompt-expert time of one layer on a P100, IQ3_XXS / Q5_0, at 2,048, 4,096 and 8,192 tokens: old FP16 + cuBLAS path 125.9, 153.4, 223.7 ms; FP32 tiles 44.3, 87.1, 154.2 ms; FP16 tiles 27.7, 53.0, 92.9 ms" font-family="-apple-system,BlinkMacSystemFont,'Segoe UI',Helvetica,Arial,sans-serif">
+<title>Prompt-expert time of one layer on a P100, IQ3_XXS / Q5_0, at 2,048, 4,096 and 8,192 tokens: old FP16 + cuBLAS path 125.9, 153.4, 223.7 ms; FP32 tiles 44.3, 87.1, 154.2 ms; FP16 tiles 27.7, 53.0, 92.9 ms</title>
+<defs><marker id="arr" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0,0 L10,5 L0,10 z" fill="#666666"/></marker></defs>
+<rect width="940" height="404" rx="10" fill="#ffffff"/>
+<text x="20" y="26" font-size="13" font-weight="600" fill="#666666" text-anchor="start">Figure 8 — P100 prompt-expert time, one layer, IQ3_XXS / Q5_0 (milliseconds, lower is better)</text>
+<rect x="20" y="43" width="14" height="14" rx="3" fill="#f47230"/>
+<text x="42" y="56" font-size="13" font-weight="400" fill="#191919" text-anchor="start">Old — FP16 + cuBLAS path</text>
+<rect x="242" y="43" width="14" height="14" rx="3" fill="#00b894"/>
+<text x="264" y="56" font-size="13" font-weight="400" fill="#191919" text-anchor="start">FP32 tiles</text>
+<rect x="366" y="43" width="14" height="14" rx="3" fill="#257de0"/>
+<text x="388" y="56" font-size="13" font-weight="400" fill="#191919" text-anchor="start">FP16 tiles</text>
+<line x1="64" y1="324.0" x2="916" y2="324.0" stroke="#e6e8eb" stroke-width="1"/>
+<text x="56" y="328.0" font-size="12" font-weight="400" fill="#666666" text-anchor="end">0</text>
+<line x1="64" y1="280.0" x2="916" y2="280.0" stroke="#e6e8eb" stroke-width="1"/>
+<text x="56" y="284.0" font-size="12" font-weight="400" fill="#666666" text-anchor="end">50</text>
+<line x1="64" y1="236.0" x2="916" y2="236.0" stroke="#e6e8eb" stroke-width="1"/>
+<text x="56" y="240.0" font-size="12" font-weight="400" fill="#666666" text-anchor="end">100</text>
+<line x1="64" y1="192.0" x2="916" y2="192.0" stroke="#e6e8eb" stroke-width="1"/>
+<text x="56" y="196.0" font-size="12" font-weight="400" fill="#666666" text-anchor="end">150</text>
+<line x1="64" y1="148.0" x2="916" y2="148.0" stroke="#e6e8eb" stroke-width="1"/>
+<text x="56" y="152.0" font-size="12" font-weight="400" fill="#666666" text-anchor="end">200</text>
+<line x1="64" y1="104.0" x2="916" y2="104.0" stroke="#e6e8eb" stroke-width="1"/>
+<text x="56" y="108.0" font-size="12" font-weight="400" fill="#666666" text-anchor="end">250</text>
+<line x1="64" y1="324" x2="916" y2="324" stroke="#666666" stroke-width="1.2"/>
+<rect x="126.0" y="213.2" width="48" height="110.8" rx="2" fill="#f47230"/>
+<text x="150.0" y="207.208" font-size="12" font-weight="600" fill="#191919" text-anchor="middle">125.9</text>
+<rect x="182.0" y="285.0" width="48" height="39.0" rx="2" fill="#00b894"/>
+<text x="206.0" y="279.016" font-size="12" font-weight="600" fill="#191919" text-anchor="middle">44.3</text>
+<rect x="238.0" y="299.6" width="48" height="24.4" rx="2" fill="#257de0"/>
+<text x="262.0" y="293.624" font-size="12" font-weight="600" fill="#191919" text-anchor="middle">27.7</text>
+<text x="206.0" y="344" font-size="12" font-weight="400" fill="#666666" text-anchor="middle">2,048 tokens</text>
+<rect x="410.0" y="189.0" width="48" height="135.0" rx="2" fill="#f47230"/>
+<text x="434.0" y="183.008" font-size="12" font-weight="600" fill="#191919" text-anchor="middle">153.4</text>
+<rect x="466.0" y="247.4" width="48" height="76.6" rx="2" fill="#00b894"/>
+<text x="490.0" y="241.352" font-size="12" font-weight="600" fill="#191919" text-anchor="middle">87.1</text>
+<rect x="522.0" y="277.4" width="48" height="46.6" rx="2" fill="#257de0"/>
+<text x="546.0" y="271.36" font-size="12" font-weight="600" fill="#191919" text-anchor="middle">53.0</text>
+<text x="490.0" y="344" font-size="12" font-weight="400" fill="#666666" text-anchor="middle">4,096 tokens</text>
+<rect x="694.0" y="127.1" width="48" height="196.9" rx="2" fill="#f47230"/>
+<text x="718.0" y="121.144" font-size="12" font-weight="600" fill="#191919" text-anchor="middle">223.7</text>
+<rect x="750.0" y="188.3" width="48" height="135.7" rx="2" fill="#00b894"/>
+<text x="774.0" y="182.304" font-size="12" font-weight="600" fill="#191919" text-anchor="middle">154.2</text>
+<rect x="806.0" y="242.2" width="48" height="81.8" rx="2" fill="#257de0"/>
+<text x="830.0" y="236.248" font-size="12" font-weight="600" fill="#191919" text-anchor="middle">92.9</text>
+<text x="774.0" y="344" font-size="12" font-weight="400" fill="#666666" text-anchor="middle">8,192 tokens</text>
+<text x="470" y="378" font-size="12" font-weight="400" fill="#666666" text-anchor="middle">One layer's prompt experts on a P100, IQ3_XXS / Q5_0; lower is better</text>
+</svg>
