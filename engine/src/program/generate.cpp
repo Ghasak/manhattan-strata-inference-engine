@@ -33233,7 +33233,7 @@ int main(int argc, char** argv) {
                     for (int i = 0; i <= a; ++i) consumed.push_back(A.tok[i]);
                     draft_offered += A.T - 1;
                     draft_accepted += a;
-                    if (draft_trace_f != nullptr && !A.sfx && A.T > 1) {
+                    if (draft_trace_f != nullptr && !A.sfx && !A.lk && A.T > 1) {   // MTP windows only (not lookup / lookup-continuation)
                         // STRATA_DRAFT_TRACE round line (Scream-P100 stop_iso format; argmax drafts: q == p1 = A.prob)
                         const int n_dr = A.T - 1;
                         const bool greedy = req_sp.greedy || !(req_sp.temperature > 0.0f);
