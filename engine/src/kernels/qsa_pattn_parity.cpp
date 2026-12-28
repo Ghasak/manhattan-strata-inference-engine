@@ -201,6 +201,42 @@ struct Harness {
                 same = false;
             }
         }
+        // STRATA_P100_ATTN_DEC: the decode entry through the prompt kernels — any_arch must equal the reference on every
+        // card; the checked entry must accept on sm_6x only.
+        ck(cudaMemset(scratch_new, 0xFF, sbytes), "decode scratch fill");
+        ck(cudaMemset(attn_new, 0x7F, n * 4), "decode output fill");
+        const bool took_dany = k::qsa_pattn_decode_batch_any_arch(q, pools, ids, steps, cap, s, scratch_new, scratch_floats,
+                                                                  attn_new, n_q, nullptr);
+        if (!took_dany) {
+            std::printf("FAIL: qsa_pattn_decode_batch_any_arch declined (cap %lld n_q %d)\n", (long long) cap, n_q);
+            same = false;
+        } else {
+            ck(cudaDeviceSynchronize(), "decode any-arch");
+            ck(cudaMemcpy(b.data(), attn_new, n * 4, cudaMemcpyDeviceToHost), "read decode any-arch");
+            if (std::memcmp(a.data(), b.data(), n * 4) != 0) {
+                size_t first = 0;
+                while (first < n && std::memcmp(&a[first], &b[first], 4) == 0) ++first;
+                std::printf("FAIL: qsa_pattn_decode_batch_any_arch differs (cap %lld n_q %d): first %lld %.9g vs %.9g\n",
+                            (long long) cap, n_q, (long long) first, a[first], b[first]);
+                same = false;
+            }
+        }
+        ck(cudaMemset(scratch_new, 0xFF, sbytes), "decode checked scratch fill");
+        ck(cudaMemset(attn_new, 0x7F, n * 4), "decode checked output fill");
+        const bool checked_d = k::qsa_pattn_decode_batch(q, pools, ids, steps, cap, s, scratch_new, scratch_floats,
+                                                         attn_new, n_q, nullptr);
+        if (checked_d != on_pascal) {
+            std::printf("FAIL: qsa_pattn_decode_batch accepted=%d on sm_6x=%d (cap %lld n_q %d)\n", checked_d, on_pascal,
+                        (long long) cap, n_q);
+            same = false;
+        } else if (checked_d) {
+            ck(cudaDeviceSynchronize(), "decode checked entry");
+            ck(cudaMemcpy(b.data(), attn_new, n * 4, cudaMemcpyDeviceToHost), "read decode checked entry");
+            if (std::memcmp(a.data(), b.data(), n * 4) != 0) {
+                std::printf("FAIL: qsa_pattn_decode_batch differs from the reference (cap %lld n_q %d)\n", (long long) cap, n_q);
+                same = false;
+            }
+        }
         return same ? 0 : 1;
     }
 };

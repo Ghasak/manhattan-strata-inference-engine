@@ -30,6 +30,23 @@ namespace strata::kernels {
 /// STRATA_PATTN_SM60: 0 off (default, and in a build without the sm_6x kernels); 1 on.
 int pattn_mode();
 
+/// STRATA_P100_ATTN_DEC: 0 off (default, and in a build without the sm_6x kernels); 1 on.
+/// The decode window's QSA attention through the prompt-attention kernels (ps_score_x_kernel + the chunk-parallel
+/// ps_value_chunk_kernel + the decode merge), the decode scratch layout of qsa_decode_attn_batch, sm_6x only.
+int pattn_dec_mode();
+
+/// qsa_decode_attn_batch's decode window through the sm_6x prompt kernels: `scratch` holds the decode layout
+/// (qsa_decode_attn_scratch_floats(cap, s) floats a query, `scratch_floats` in all), `attn` [n_q][n_head][HD] is written.
+/// False: not applicable or a launch failed (the caller runs qsa_decode_attn_batch — bit for bit the same result).
+bool qsa_pattn_decode_batch(const float* q, const QsaAttnPools& pools, const int32_t* ids, const int32_t* steps,
+                            int64_t cap, const QsaShapes& s, float* scratch, uint64_t scratch_floats, float* attn,
+                            int64_t n_q, void* stream);
+
+/// The same without the compute-capability test, for src/kernels/qsa_pattn_parity.cpp.
+bool qsa_pattn_decode_batch_any_arch(const float* q, const QsaAttnPools& pools, const int32_t* ids, const int32_t* steps,
+                                     int64_t cap, const QsaShapes& s, float* scratch, uint64_t scratch_floats,
+                                     float* attn, int64_t n_q, void* stream);
+
 /// qsa_decode_attn_batch for all `n_q` queries of a prompt chunk in one call (int8 K/V, sm_6x, experimental build).
 /// `scratch` / `scratch_floats`: the caller's attention scratch (prefill.cpp: attn_batch x qsa_decode_attn_scratch_floats).
 /// False: not applicable or a launch failed (nothing the caller can rely on was written; it runs the usual loop).

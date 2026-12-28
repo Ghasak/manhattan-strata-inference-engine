@@ -158,6 +158,7 @@ bool batch_wide_commit_groups_enabled() {
 #include "strata/kernels/kv_stream.hpp"
 #include "strata/kernels/qsa.hpp"
 #include "strata/kernels/qsa_decode_attn.hpp"
+#include "strata/kernels/qsa_pattn.hpp"
 #include "strata/kernels/qsa_select.hpp"
 #include "strata/kernels/quantize_act.hpp"
 #include "strata/kernels/rope.hpp"
@@ -4534,8 +4535,14 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
                                                                  (uint64_t) n * (uint64_t) attn_scratch_floats_, attn_ + tb * NH * HD, n, cs)))
                 {
                 strata::dispatch::notef("qsa layer: decode attention batch kernels (split tensor-core attention off or declined) kv_rot=%ld", (long) st.kv_rot);
-                qsa_decode_attn_batch(qcur_ + tb * NH * HD, pools, sel_ + (size_t) tb * cap_, attn_step, cap_,
-                                      s, attn_scratch_ + (size_t) tb * attn_scratch_floats_, attn_ + tb * NH * HD, n, cs);
+                // STRATA_P100_ATTN_DEC=1 (sm_6x only): the decode window through the prompt attention kernels
+                // (spec/qsa_pattn.hpp); off or not applicable / a launch failed -> the usual decode kernels
+                if (!(strata::kernels::pattn_dec_mode() && strata::kernels::qsa_pattn_decode_batch(
+                          qcur_ + tb * NH * HD, pools, sel_ + (size_t) tb * cap_, attn_step, cap_, s,
+                          attn_scratch_ + (size_t) tb * attn_scratch_floats_,
+                          (uint64_t) n * (uint64_t) attn_scratch_floats_, attn_ + tb * NH * HD, n, cs)))
+                    qsa_decode_attn_batch(qcur_ + tb * NH * HD, pools, sel_ + (size_t) tb * cap_, attn_step, cap_,
+                                          s, attn_scratch_ + (size_t) tb * attn_scratch_floats_, attn_ + tb * NH * HD, n, cs);
                 }
                 }
                 stamp(l, 13, grp);

@@ -50,6 +50,25 @@ int pattn_mode() {
     return m;
 }
 
+// STRATA_P100_ATTN_DEC=1: the decode window's QSA attention through the sm_6x prompt kernels (read once).
+int pattn_dec_mode() {
+    static const int m = [] {
+        const char* v = std::getenv("STRATA_P100_ATTN_DEC");
+        const int x = v != nullptr && *v != '\0' ? std::atoi(v) : 0;
+        if (x == 0) return 0;
+#if STRATA_PATTN_BUILT
+        std::fprintf(stderr, "strata pattn: STRATA_P100_ATTN_DEC=%d: the decode windows' QSA attention on the sm_6x prompt "
+                             "kernels (bit for bit qsa_decode_attn_batch; int8 K/V)\n", x);
+        return 1;
+#else
+        std::fprintf(stderr, "strata pattn: STRATA_P100_ATTN_DEC is set, but this build has no sm_6x kernels "
+                             "(CUDA with STRATA_EXPERIMENTAL_SM60 only); the usual attention runs\n");
+        return 0;
+#endif
+    }();
+    return m;
+}
+
 #if STRATA_PATTN_BUILT
 namespace {
 
@@ -224,12 +243,13 @@ __global__ void __launch_bounds__(THREADS, 2) ps_score_x_kernel(const float* __r
                                                                 const int32_t* __restrict__ ids,
                                                                 const int32_t* __restrict__ step, int n_kv_heads,
                                                                 int page_size, float scale, float* __restrict__ blocks,
-                                                                int n_chunks, int cap) {
+                                                                int n_chunks, int cap, long long row_stride,
+                                                                int slot_stride) {
     q += (size_t) blockIdx.z * (size_t) (n_kv_heads * G) * HD;
     ids += (size_t) blockIdx.z * (size_t) cap;
     step += (size_t) blockIdx.z * kStepCount;
     const int chunk = blockIdx.x, kvh = blockIdx.y;
-    float* const blk = blocks + (((size_t) blockIdx.z * n_kv_heads + kvh) * n_chunks + chunk) * PS_BLK;
+    float* const blk = blocks + (size_t) blockIdx.z * (size_t) row_stride + ((size_t) kvh * n_chunks + chunk) * (size_t) slot_stride;
     __shared__ __align__(16) int8_t sk[CHUNK][HD];
     __shared__ __align__(16) float sks[CHUNK][NSC];
     __shared__ float sp[G][CHUNK];
@@ -397,6 +417,75 @@ __global__ void __launch_bounds__(64) ps_value_d4_kernel(QsaAttnPools p, const i
     }
 }
 
+// ps_value_chunk_kernel: the decode window's value phase — one CTA per (chunk, KV head, query), 64 threads,
+// 4 dims x 12 heads a thread (ps_value_d4_kernel's fold expression), folding only this chunk's cells in ascending
+// order and writing the chunk's unnormalised partial sums where qsa_decode_attn_merge_batch reads them:
+// part_acc[slot*G*HD + h*HD + d], part_m/part_l[slot*G + h]; slot = kvh*n_chunks + chunk.
+// The score block sits at the same slot start (920 floats of the 3072), so the CTA reads its whole block into
+// shared memory before anything is written.
+// shortcut: in-place score block -> partial slot reuse; upgrade if the decode merge layout changes.
+__global__ void __launch_bounds__(64) ps_value_chunk_kernel(QsaAttnPools p, const int32_t* __restrict__ steps,
+                                                            float* __restrict__ scratch, int n_kv_heads, int n_chunks,
+                                                            long long row_stride) {
+    const int chunk = blockIdx.x, kvh = blockIdx.y, z = blockIdx.z;
+    const int t = threadIdx.x;
+    const size_t slot = (size_t) kvh * n_chunks + chunk;
+    float* const qbase = scratch + (size_t) z * (size_t) row_stride;
+    float* const blk = qbase + slot * (size_t) (G * HD);
+    float* const part_m = qbase + (size_t) n_chunks * n_kv_heads * G * HD;
+    float* const part_l = part_m + (size_t) n_chunks * n_kv_heads * G;
+    const int width = __ldg(steps + (size_t) z * kStepCount + kStepWidth);
+    const int n_here = min(CHUNK, width - chunk * CHUNK);
+    if (n_here <= 0) {
+        if (t < G) { part_m[slot * G + t] = -FLT_MAX; part_l[slot * G + t] = 0.0f; }
+        return;
+    }
+    __shared__ float sm_m[G], sm_l[G];
+    __shared__ __align__(16) float spt[CHUNK][G];
+    __shared__ long long srow[CHUNK];
+#pragma unroll
+    for (int j = 0; j < G * CHUNK / 64; ++j) {
+        const int idx = t + 64 * j, h = idx / CHUNK, cell = idx % CHUNK;
+        spt[cell][h] = blk[idx];
+    }
+    srow[t] = reinterpret_cast<const long long*>(blk + G * CHUNK)[t];
+    if (t < G) {
+        sm_m[t] = blk[G * CHUNK + 2 * CHUNK + t];
+        sm_l[t] = blk[G * CHUNK + 2 * CHUNK + G + t];
+    }
+    __syncthreads();
+    if (t < G) { part_m[slot * G + t] = sm_m[t]; part_l[slot * G + t] = sm_l[t]; }
+    const int d0 = 4 * t, g = d0 / KV_Q8_GROUP;
+    float a[4][G];
+#pragma unroll
+    for (int h = 0; h < G; ++h)
+#pragma unroll
+        for (int d = 0; d < 4; ++d) a[d][h] = 0.0f;
+    for (int cl = 0; cl < n_here; ++cl) {
+        const long long r = srow[cl];
+        if (r < 0) continue;   // masked / absent cell: its weight e is 0, contributes nothing
+        const uint32_t codes = __ldg(reinterpret_cast<const uint32_t*>(p.v_q + r * HD + d0));
+        const float sc = __half2float(__ushort_as_half(__ldg(p.v_scale + r * NSC + g)));
+        const float v[4] = {(float) (int8_t) (codes & 0xFF) * sc, (float) (int8_t) ((codes >> 8) & 0xFF) * sc,
+                            (float) (int8_t) ((codes >> 16) & 0xFF) * sc, (float) (int8_t) (codes >> 24) * sc};
+        const float4* w4 = reinterpret_cast<const float4*>(spt[cl]);
+#pragma unroll
+        for (int h = 0; h < G; h += 4) {
+            const float4 w = w4[h / 4];
+#pragma unroll
+            for (int d = 0; d < 4; ++d) {
+                a[d][h]     = fmaf(w.x, v[d], a[d][h]);
+                a[d][h + 1] = fmaf(w.y, v[d], a[d][h + 1]);
+                a[d][h + 2] = fmaf(w.z, v[d], a[d][h + 2]);
+                a[d][h + 3] = fmaf(w.w, v[d], a[d][h + 3]);
+            }
+        }
+    }
+#pragma unroll
+    for (int h = 0; h < G; ++h)
+        *reinterpret_cast<float4*>(blk + (size_t) h * HD + d0) = make_float4(a[0][h], a[1][h], a[2][h], a[3][h]);
+}
+
 bool sm6x_device() {
     static int cc[64] = {};
     int dev = 0;
@@ -447,7 +536,8 @@ bool qsa_pattn_batch_any_arch(const float* q, const QsaAttnPools& pools, const i
         const int32_t* ib = ids + (size_t) t0 * cap;
         const int32_t* sb = steps + (size_t) t0 * kStepCount;
         ps_score_x_kernel<1><<<g1, THREADS, 0, st>>>(qb, pools, ib, sb, (int) s.n_head_kv, (int) s.page_size, scale,
-                                                     scratch, n_chunks, (int) cap);
+                                                     scratch, n_chunks, (int) cap,
+                                                     (long long) s.n_head_kv * n_chunks * PS_BLK, PS_BLK);
         ps_value_d4_kernel<<<g2, 64, 0, st>>>(pools, sb, scratch, (int) s.n_head_kv, n_chunks,
                                               attn + (size_t) t0 * s.n_head * HD);
     }
@@ -464,11 +554,64 @@ bool qsa_pattn_batch_any_arch(const float* q, const QsaAttnPools& pools, const i
     return true;
 }
 
+bool qsa_pattn_decode_batch(const float* q, const QsaAttnPools& pools, const int32_t* ids, const int32_t* steps, int64_t cap,
+                            const QsaShapes& s, float* scratch, uint64_t scratch_floats, float* attn, int64_t n_q,
+                            void* stream) {
+    return sm6x_device() && qsa_pattn_decode_batch_any_arch(q, pools, ids, steps, cap, s, scratch, scratch_floats, attn, n_q, stream);
+}
+
+bool qsa_pattn_decode_batch_any_arch(const float* q, const QsaAttnPools& pools, const int32_t* ids, const int32_t* steps,
+                                     int64_t cap, const QsaShapes& s, float* scratch, uint64_t scratch_floats,
+                                     float* attn, int64_t n_q, void* stream) {
+    if (n_q <= 0) return true;
+    if constexpr (G != 8 && G != 12) return false;
+    if (s.head_dim != HD || s.n_head != (int64_t) G * s.n_head_kv || cap <= 0 || !scratch || !ids || !steps ||
+        !pools.page_table || qsa_pools_fp8(pools) || pools.k_q == nullptr || pools.v_q == nullptr || pools.k_q4 != nullptr ||
+        pools.v_q4 != nullptr || !pools.k_scale || !pools.v_scale)
+        return false;
+    const cudaStream_t st = (cudaStream_t) stream;
+    const int n_chunks = (int) ((cap + CHUNK - 1) / CHUNK);
+    const float scale = 1.0f / sqrtf((float) HD);
+    if (n_chunks > NCM) return false;
+    const uint64_t per_q = qsa_decode_attn_scratch_floats(cap, s);   // the decode scratch layout, one row
+    const int64_t max_batch = (int64_t) (scratch_floats / per_q);
+    if (max_batch < 1) return false;
+    const int64_t n_batches = (n_q + max_batch - 1) / max_batch;
+    const int64_t batch = (n_q + n_batches - 1) / n_batches;
+    const long long row_stride = (long long) per_q;
+    for (int64_t t0 = 0; t0 < n_q; t0 += batch) {
+        const int64_t nb = n_q - t0 < batch ? n_q - t0 : batch;
+        const dim3 g1((unsigned) n_chunks, (unsigned) s.n_head_kv, (unsigned) nb);
+        const float* qb = q + (size_t) t0 * s.n_head * HD;
+        const int32_t* ib = ids + (size_t) t0 * cap;
+        const int32_t* sb = steps + (size_t) t0 * kStepCount;
+        float* const scr = scratch + (size_t) t0 * per_q;
+        ps_score_x_kernel<1><<<g1, THREADS, 0, st>>>(qb, pools, ib, sb, (int) s.n_head_kv, (int) s.page_size, scale,
+                                                     scr, n_chunks, (int) cap, row_stride, G * HD);
+        ps_value_chunk_kernel<<<g1, 64, 0, st>>>(pools, sb, scr, (int) s.n_head_kv, n_chunks, row_stride);
+        qsa_decode_attn_merge_batch(sb, cap, s, scr, attn + (size_t) t0 * s.n_head * HD, nb, st);
+    }
+    const cudaError_t e = cudaGetLastError();
+    if (e != cudaSuccess) {
+        static bool warned = false;
+        if (!warned) {
+            warned = true;
+            std::fprintf(stderr, "strata pattn: decode launch failed (%s); the usual attention runs instead\n", cudaGetErrorString(e));
+        }
+        return false;
+    }
+    return true;
+}
+
 #else  // not the experimental sm_60 CUDA build
 bool qsa_pattn_batch(const float*, const QsaAttnPools&, const int32_t*, const int32_t*, int64_t, const QsaShapes&,
                      float*, uint64_t, float*, int64_t, void*) { return false; }
 bool qsa_pattn_batch_any_arch(const float*, const QsaAttnPools&, const int32_t*, const int32_t*, int64_t, const QsaShapes&,
                               float*, uint64_t, float*, int64_t, void*) { return false; }
+bool qsa_pattn_decode_batch(const float*, const QsaAttnPools&, const int32_t*, const int32_t*, int64_t, const QsaShapes&,
+                            float*, uint64_t, float*, int64_t, void*) { return false; }
+bool qsa_pattn_decode_batch_any_arch(const float*, const QsaAttnPools&, const int32_t*, const int32_t*, int64_t,
+                                     const QsaShapes&, float*, uint64_t, float*, int64_t, void*) { return false; }
 #endif
 
 }  // namespace strata::kernels

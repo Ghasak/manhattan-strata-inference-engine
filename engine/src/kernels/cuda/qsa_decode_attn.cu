@@ -4090,6 +4090,12 @@ void qsa_decode_attn_merge_only(const int32_t* steps, int64_t cap, const QsaShap
     }
 }
 
+void qsa_decode_attn_merge_batch(const int32_t* steps, int64_t cap, const QsaShapes& s, const float* scratch,
+                                 float* attn, int64_t n_q, void* stream) {
+    if (n_q <= 0) return;
+    launch_merge_batch(steps, cap, s, scratch, attn, n_q, attn_merge_v2(), (cudaStream_t) stream);
+}
+
 #if defined(__HIPCC__) && !defined(STRATA_HIP_GFX906)
 namespace {
 
