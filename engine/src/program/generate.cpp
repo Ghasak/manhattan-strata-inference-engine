@@ -213,6 +213,11 @@ using DraftReady = DraftControl::Readiness;
 #include "strata/program/kve3_auto.hpp"
 #include "strata/program/kv_auto_spill.hpp"
 #include "strata/program/par_counters.hpp"
+// STRATA_MTP_STOP_ISO=<tables file>: the learned MTP stop rule (spec/stop_iso.hpp), loaded once per process (opt-in).
+static const strata::spec::stop_iso::Rule& stop_iso_rule() {
+    static const strata::spec::stop_iso::Rule r = strata::spec::stop_iso::from_env("STRATA_MTP_STOP_ISO", "strata generate");
+    return r;
+}
 #if defined(__linux__)
 #include <execinfo.h>
 #include <fcntl.h>
@@ -22095,7 +22100,7 @@ int main(int argc, char** argv) {
         strata::spec::DraftPolicy::ChainState chain_st;
         int chain_rows = 1;   // the window the cost-aware rule kept in the MTP chain just drafted
         policy.set_robust(spec_cost);
-        if (spec_cost && use_mtp)
+        if (spec_cost && use_mtp && !stop_iso_rule().on())   // STRATA_MTP_STOP_ISO: the learned rule replaces the cost rule
             mtp.set_chain_rule([&](int idx, float pj) {
                 const bool k = policy.keep_draft(chain_st, idx, pj, S_mtp);
                 chain_rows = chain_st.best_rows;
@@ -31559,6 +31564,20 @@ int main(int argc, char** argv) {
             }
             // per-request sampling for the verify window's head (greedy when temperature is absent)
             strata::kernels::SamplerParams req_sp = request_sampling();
+            // STRATA_MTP_STOP_ISO: the learned stop rule's set for this request (nullptr: the engine's own rule)
+            const strata::spec::stop_iso::Set* req_iso = nullptr;
+            if (stop_iso_rule().on() && use_mtp && !active_mtp().prob())
+                req_iso = stop_iso_rule().pick(req_sp.temperature, req_sp.top_p, (float) req_sp.top_k, req_sp.penalty_present);
+            // STRATA_DRAFT_TRACE=<file>: per-round MTP trace for tools/manhattan/stop_iso_fit.py (appends; bench only)
+            static std::FILE* draft_trace_f = [] {
+                const char* p = ::strata::program::RuntimeConfig::value("STRATA_DRAFT_TRACE");
+                return (p != nullptr && p[0] != '\0') ? std::fopen(p, "a") : nullptr;
+            }();
+            static long draft_trace_seq = 0;
+            const long trace_req = draft_trace_f != nullptr ? ++draft_trace_seq : 0;
+            if (draft_trace_f != nullptr)
+                std::fprintf(draft_trace_f, "#R\t%ld\t%.3f\t%.3f\t%d\t%.3f\n", trace_req, (double) req_sp.temperature,
+                             (double) req_sp.top_p, req_sp.top_k, (double) req_sp.penalty_present);
             if (!ver.set_logit_bias(req_bias, err) || (pipe && !ver_b.set_logit_bias(req_bias, err))) {
                 std::printf("ERR %s\n", err.c_str());
                 return 1;
@@ -32736,7 +32755,10 @@ int main(int argc, char** argv) {
                 // the serial loop's window size over the chain's outputs from index `from` (`avail` of them)
                 auto t_rule = [&](const float* pr, int from, int avail) {
                     int T = S_mtp;
-                    if (req_spec_min_p > 0.0) {
+                    if (req_iso != nullptr) {
+                        const int avc = std::max(0, avail - from);
+                        T = strata::spec::stop_iso::window(*req_iso, pr, from, avc, std::min(S_mtp, 1 + avc));
+                    } else if (req_spec_min_p > 0.0) {
                         T = 1;
                         while (T < S_mtp && from + T - 1 < avail && pr[from + T - 1] >= (float) req_spec_min_p) ++T;
                     }
@@ -32988,7 +33010,13 @@ int main(int argc, char** argv) {
                             // loop's rule), so A goes to stage 0 as soon as that is known, not after all S_mtp - 1
                             const int k = k_ready;
                             bool decided = k >= S_mtp - 1;
-                            if (!decided && req_spec_min_p > 0.0)
+                            if (req_iso != nullptr) {
+                                if (!decided) {
+                                    const int avc = std::min(k, S_mtp - 1);
+                                    decided = strata::spec::stop_iso::window(*req_iso, mtp.chain_prob(), 0, avc,
+                                                  std::min(S_mtp, 1 + avc)) < 1 + avc;
+                                }
+                            } else if (!decided && req_spec_min_p > 0.0)
                                 for (int j = 0; j < k; ++j)
                                     if (mtp.chain_prob()[j] < (float) req_spec_min_p) { decided = true; break; }
                             if (decided) {
@@ -33043,14 +33071,24 @@ int main(int argc, char** argv) {
                             bool decided = false;
                             if (!lazy) {
                                 decided = r == 1 || k >= base + S_mtp;
-                                if (!decided && k > base + 1 && req_spec_min_p > 0.0)
-                                    for (int j = base + 1; j < k; ++j)
-                                        if (op[j] < (float) req_spec_min_p) { decided = true; break; }
+                                if (!decided && k > base + 1) {
+                                    if (req_iso != nullptr) {
+                                        const int avc = k - base - 1;
+                                        decided = strata::spec::stop_iso::window(*req_iso, op, base + 1, avc,
+                                                      std::min(S_mtp, 1 + avc)) < 1 + avc;
+                                    } else if (req_spec_min_p > 0.0)
+                                        for (int j = base + 1; j < k; ++j)
+                                            if (op[j] < (float) req_spec_min_p) { decided = true; break; }
+                                }
                             } else if (A.sfx) {
                                 decided = true;   // a lookup window's bonus is not the chain's: nothing more to ask of it
                             } else if (k > base) {
                                 bool cut = false;   // a draft below spec_min_p ends B (the serial loop's rule)
-                                if (req_spec_min_p > 0.0)
+                                if (req_iso != nullptr) {
+                                    const int avc = k - base - 1;
+                                    cut = avc > 0 && strata::spec::stop_iso::window(*req_iso, op, base + 1, avc,
+                                                               std::min(S_mtp, 1 + avc)) < 1 + avc;
+                                } else if (req_spec_min_p > 0.0)
                                     for (int j = base + 1; j < k; ++j)
                                         if (op[j] < (float) req_spec_min_p) { cut = true; break; }
                                 decided = cut || k >= base + S_mtp || k >= chain_cap ||
@@ -33165,6 +33203,7 @@ int main(int argc, char** argv) {
                     chain_kind = 0;
                     int a = 0;
                     while (a < A.T - 1 && A.tok[a + 1] == outp[(size_t) a]) ++a;
+                    const int a_raw = a;   // before the hold/stop bound: the trace's accepted count
                     if (stop_bound || hold_on)   // (a hold always bounds the commit: the server's next pass continues from it)
                         a = strata::core::serve_stop_bound(a + 1, strata::core::serve_hold_remaining(a + 1, produced_n, max_new,
                                                                hold_on ? req_hold_n : -1, req_hold_id, outp.data()),
@@ -33194,6 +33233,22 @@ int main(int argc, char** argv) {
                     for (int i = 0; i <= a; ++i) consumed.push_back(A.tok[i]);
                     draft_offered += A.T - 1;
                     draft_accepted += a;
+                    if (draft_trace_f != nullptr && !A.sfx && A.T > 1) {
+                        // STRATA_DRAFT_TRACE round line (Scream-P100 stop_iso format; argmax drafts: q == p1 = A.prob)
+                        const int n_dr = A.T - 1;
+                        const bool greedy = req_sp.greedy || !(req_sp.temperature > 0.0f);
+                        std::fprintf(draft_trace_f, "%ld\t%.3f\t%d\t%d\t", trace_req, (double) req_sp.temperature, n_dr, a_raw);
+                        for (int j = 0; j < n_dr; ++j) std::fprintf(draft_trace_f, "%s%.4f", j ? "," : "", (double) A.prob[j]);
+                        std::fprintf(draft_trace_f, "\t");
+                        for (int j = 0; j < n_dr; ++j) std::fprintf(draft_trace_f, "%s%.4f", j ? "," : "", (double) A.prob[j]);
+                        std::fprintf(draft_trace_f, "\t");
+                        for (int j = 0; j < n_dr; ++j) {
+                            if (greedy) std::fprintf(draft_trace_f, "%s%d", j ? "," : "", A.tok[j + 1] == outp[(size_t) j] ? 1 : 0);
+                            else std::fprintf(draft_trace_f, "%s-", j ? "," : "");
+                        }
+                        std::fprintf(draft_trace_f, "\tM\t%d\t0.000\t0.000\n", A.T);
+                        std::fflush(draft_trace_f);
+                    }
                     ++rounds;
                     if (drive.d.fs) drive.d.fs->completed.fetch_add(1, std::memory_order_release);
                     ++dec_windows;
@@ -34334,7 +34389,7 @@ int main(int argc, char** argv) {
                         strata::spec::WindowRuleIn wr;
                         wr.use_mtp = use_mtp && !solo_mtp_oom_skip; wr.draft_on = req_draft_on; wr.df2_active = req_df2; wr.spec_cost = spec_cost; wr.first_window = first_window;
                         wr.chain_rows = chain_rows; wr.cap = S_mtp; wr.start = T; wr.spec_min_p = req_spec_min_p;
-                        wr.draft_conf = o.draft_conf; wr.dprob = dprob.data();
+                        wr.draft_conf = o.draft_conf; wr.dprob = dprob.data(); wr.iso = req_iso;
                         T = strata::spec::choose_window(wr);
                     }
                     if (o.bw_deep_spec && req_df2 && req_draft_on && !first_window && !srv_have_tree && srv_bw_avail_k > S_mtp - 1) {
@@ -35274,7 +35329,8 @@ int main(int argc, char** argv) {
                 const GatedDraftLimit draft_limit(active_mtp(), gated_proposal, S_mtp, p + a + 1, o.max_context);
                 auto draft_mtp_only = [&]() -> bool {
                     if (!srv_mtp_tree) {
-                        return active_mtp().draft_long(T, outv.data(), p, a, drafts.data(), err, dprob.data(), (float) req_spec_min_p,
+                        return active_mtp().draft_long(T, outv.data(), p, a, drafts.data(), err, dprob.data(),
+                                              req_iso ? 0.0f : (float) req_spec_min_p,
                                               nullptr, gated_proposal ? &generation : nullptr);
                     }
                     static const float mt_min_p = [] {
@@ -37854,13 +37910,17 @@ int main(int argc, char** argv) {
             }
         }
         policy.set_robust(spec_cost);
-        if (spec_cost && use_mtp)
+        if (spec_cost && use_mtp && !stop_iso_rule().on())   // STRATA_MTP_STOP_ISO: the learned rule replaces the cost rule
             mtp.set_chain_rule([&](int idx, float pj) {
                 const bool k = policy.keep_draft(chain_st, idx, pj, S_mtp);
                 chain_rows = chain_st.best_rows;
                 return k;
             });
         { const auto lm_ = lookup_size_mask(o); policy.set_sizes(lm_.lo, lm_.hi); }
+        // STRATA_MTP_STOP_ISO: the learned stop rule's set for this CLI run (nullptr: the engine's own rule)
+        const strata::spec::stop_iso::Set* cli_iso = nullptr;
+        if (stop_iso_rule().on() && use_mtp && !mtp.prob())
+            cli_iso = stop_iso_rule().pick(o.temperature, o.top_p, (float) o.top_k, 0.0f);
         std::vector<int32_t> sbuf((size_t) o.spec, 0);
         int64_t sfx_windows = 0, sfx_drafts = 0, sfx_ok = 0;
         DraftControl standalone_control;
@@ -38142,7 +38202,8 @@ int main(int argc, char** argv) {
                 return true;
             }
 #endif
-            return mtp.draft_long(T_, outv.data(), p, a_, drafts.data(), err, dprob.data(), (float) o.spec_min_p,
+            return mtp.draft_long(T_, outv.data(), p, a_, drafts.data(), err, dprob.data(),
+                                  cli_iso ? 0.0f : (float) o.spec_min_p,
                                   nullptr, gated_proposal ? &generation : nullptr);
         };
         int win_cap = o.spec;   // the widest window the VRAM allows (lowered on an out-of-memory capture, see below)
@@ -38197,7 +38258,7 @@ int main(int argc, char** argv) {
                 strata::spec::WindowRuleIn wr;
                 wr.use_mtp = use_mtp; wr.draft_on = draft_on; wr.df2_active = spec_uses_df2; wr.spec_cost = spec_cost; wr.first_window = first_window;
                 wr.chain_rows = chain_rows; wr.cap = S_mtp; wr.start = T; wr.spec_min_p = o.spec_min_p;
-                wr.draft_conf = o.draft_conf; wr.dprob = dprob.data();
+                wr.draft_conf = o.draft_conf; wr.dprob = dprob.data(); wr.iso = cli_iso;
                 T = strata::spec::choose_window(wr);
             }
             if (o.bw_deep_spec && spec_uses_df2 && draft_on && !first_window && !have_tree && cli_bw_avail_k > S_mtp - 1) {

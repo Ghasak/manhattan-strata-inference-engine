@@ -117,6 +117,9 @@ if(STRATA_BUILD_TESTS)
   add_executable(window_rule_test src/spec/window_rule_test.cpp)   # which rule picks the window / whose q judges it, by the active draft source
   target_include_directories(window_rule_test PRIVATE include)
   add_test(NAME window_rule_test COMMAND window_rule_test)
+  add_executable(stop_iso_test src/spec/stop_iso_test.cpp)   # the learned MTP stop rule (STRATA_MTP_STOP_ISO): window, loader, Chain, window_rule branch
+  target_include_directories(stop_iso_test PRIVATE include)
+  add_test(NAME stop_iso_test COMMAND stop_iso_test)
   add_executable(draft_vocab_test src/spec/draft_vocab_test.cpp)   # the DFlash2-alone start's draft-vocabulary choice (a build's packaged default subset; the error elsewhere)
   target_include_directories(draft_vocab_test PRIVATE include)
   add_test(NAME draft_vocab_test COMMAND draft_vocab_test)
