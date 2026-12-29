@@ -78,6 +78,17 @@ inline bool coupled_draft_env() {
     return coupled_draft_state() || spec_prob_env();
 }
 
+/// STRATA_SPEC_COUPLED_PIPE=1 (I-051, off by default): coupled drafts inside --pipeline-windows 2. The chain launches the
+/// coupled graphs, so a sampled request keeps the overlapped windows; unset, it decodes serially as before.
+/// Not for STRATA_SPEC_PROB: its verifier needs q's lists, which the overlapped loop does not carry.
+inline bool coupled_pipe_env() {
+    static const bool on = [] {
+        const char* e = std::getenv("STRATA_SPEC_COUPLED_PIPE");
+        return e != nullptr && *e != '\0' && std::strcmp(e, "0") != 0;
+    }();
+    return on && coupled_draft_state() && !spec_prob_env();
+}
+
 inline void set_coupled_draft(bool on) {
     coupled_draft_state() = on;
 }

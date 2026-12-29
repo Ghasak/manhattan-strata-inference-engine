@@ -71,7 +71,26 @@ void check_history(std::mt19937& rng, int cap, int h, int n_consumed, int n_draf
 }
 }  // namespace
 
+// --pipeline-windows 2 (I-051): one chain drafts window A and, past it, window B (row 0 = the guess of A's bonus). Every
+// output must carry the counter of the row whose pick it is compared with.
+void overlapped_windows() {
+    for (int64_t p = 0; p < 5000; p += 997)
+        for (int a = 0; a < 7; ++a)
+            for (int T = 1; T < 8; ++T) {
+                const int64_t pa = p + a + 1, pb = pa + T;   // A follows a window at p with a drafts accepted; B follows A
+                for (int i = 1; i < T; ++i)
+                    check(coupled_draft_counter(coupled_draft_cell(p, a, i - 1)) == verify_row_counter(pa, i - 1), "A's draft", pa, i);
+                check(coupled_draft_counter(coupled_draft_cell(p, a, T - 1)) == verify_row_counter(pa, T - 1), "B's row 0 = A's bonus", pa, T);
+                for (int i = 1; i < 8; ++i) {
+                    check(coupled_draft_counter(coupled_draft_cell(p, a, T - 1 + i)) == verify_row_counter(pb, i - 1), "B's draft", pb, i);
+                    // the forced chain over A (accepted whole) redraws B's drafts with the same counters
+                    check(coupled_draft_counter(coupled_draft_cell(pa, T - 1, i - 1)) == verify_row_counter(pb, i - 1), "forced redraw", pb, i);
+                }
+            }
+}
+
 int main() {
+    overlapped_windows();
     std::printf("coupled_draft_test\n");
     std::mt19937 rng(20260930);
     // ---- 1 + 2: a serve-style decode (the first window is the last prompt token alone, then MTP windows)
