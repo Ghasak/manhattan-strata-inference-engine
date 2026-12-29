@@ -12,6 +12,7 @@
 #include <algorithm>
 
 #include "strata/execution/runtime_policy.hpp"
+#include "strata/spec/stop_iso.hpp"
 namespace strata::spec {
 
 struct WindowRuleIn {
@@ -26,6 +27,7 @@ struct WindowRuleIn {
     double spec_min_p = 0.0;     ///< --spec-min-p: stop at the first draft whose probability is below it (0: off)
     double draft_conf = 0.0;     ///< --draft-conf: DFlash2's window ends where the product of the probabilities falls below it (0: off)
     const float* dprob = nullptr;   ///< the drafts' probabilities, dprob[j] for draft j (the row j + 1 of the window)
+    const stop_iso::Set* iso = nullptr;   ///< STRATA_MTP_STOP_ISO: the learned stop rule's set for this request (nullptr: off)
 };
 
 /// The cost-aware MTP window applies only to the MTP chain's own candidates.
@@ -110,7 +112,9 @@ inline bool mtp_continue_draft(float pj, float min_p, float cum_tau, float& cum_
 
 inline int choose_window_with_cum_tau(const WindowRuleIn& in, float cum_tau) {
     int T = in.start;
-    if (cost_window_applies(in.use_mtp, in.spec_cost, in.df2_active, in.first_window)) {
+    if (in.iso != nullptr && in.draft_on && !in.df2_active && !in.first_window && in.dprob != nullptr) {
+        T = stop_iso::window(*in.iso, in.dprob, 0, std::max(0, in.cap - 1), in.cap);   // the learned stop rule (MTP chain only)
+    } else if (cost_window_applies(in.use_mtp, in.spec_cost, in.df2_active, in.first_window)) {
         T = std::clamp(in.chain_rows, 1, in.cap);
     } else if (in.draft_on && !in.df2_active && !in.first_window && cum_tau > 0.0f && in.dprob != nullptr) {
         T = 1;
