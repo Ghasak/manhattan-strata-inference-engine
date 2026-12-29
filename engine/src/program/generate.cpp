@@ -31602,7 +31602,10 @@ int main(int argc, char** argv) {
                     greedy.temperature = 0.0f;
                     active_mtp().set_draft_sampling(greedy);
                 } else {
-                    active_mtp().set_draft_sampling(req_sp);   // STRATA_SPEC_COUPLED=1: sampled drafts (a no-op otherwise)
+                    strata::kernels::SamplerParams dsp = req_sp;
+                    // I-051: the overlapped chain does not stage a penalty history, so such a request keeps argmax drafts
+                    if (strata::core::coupled_pipe_env() && req_sp.penalty_last_n > 0) dsp.greedy = true;
+                    active_mtp().set_draft_sampling(dsp);   // STRATA_SPEC_COUPLED=1: sampled drafts (a no-op otherwise)
                     if (batch_direct_slot_skip_mtp_kv) direct_slot_draft_sampling_guard.d = &active_mtp();
                 }
             }
@@ -32602,8 +32605,15 @@ int main(int argc, char** argv) {
             // (with STRATA_IQ_MT_MIN=1 bit for bit; sampled requests with the same Philox draw per position).
             bool pl_ran = false;
             const bool pl_want = pipe && pl_pw >= 2 && pl_snap_ok;
+            // STRATA_PIPELINE_PENALTY=1 (I-052, off by default): penalties inside the overlapped loop. Only the last stage's
+            // window A is ever sampled, on the host's order once its graph has ended, and every token before A is final then:
+            // the rows are the serial loop's.  A request without thinking carries a presence penalty (qwen4_dialect.py).
+            static const bool pl_penalty = [] {
+                const char* v = ::strata::program::RuntimeConfig::value("STRATA_PIPELINE_PENALTY");
+                return v != nullptr && std::atoi(v) != 0;
+            }();
             const char* pl_serial = !pl_want ? nullptr
-                                  : hist_n > 0 ? "repetition penalties (penalty_last_n)"
+                                  : hist_n > 0 && !pl_penalty ? "repetition penalties (penalty_last_n)"
                                   : mtp.coupled() && !strata::core::coupled_pipe_env() ? "coupled draft sampling"
                                   : req_mask ? "a JSON response format (token mask)" : nullptr;
             if (pl_serial != nullptr) {   // said once per reason
@@ -32957,6 +32967,14 @@ int main(int argc, char** argv) {
                         strata::core::Verifier& v = V1(A);
                         if (v.service(&drive_pool_split, SDf(A), err) < 0) return die(err);
                         if (v.done(err)) {
+                            if (hist_n > 0) {   // I-052: `consumed` ends right before A's row 0, as in the serial loop
+                                strata::kernels::penalty_rows(consumed.data() + pen_gen0, (int64_t) (consumed.size() - pen_gen0), A.tok, A.T,
+                                                              hist_n, hist_stage.data());
+                                const strata::core::OnDevice on_h(hist_dev);
+                                if (cudaMemcpy(d_hist, hist_stage.data(), (size_t) A.T * (size_t) hist_n * sizeof(int32_t),
+                                               cudaMemcpyHostToDevice) != cudaSuccess)
+                                    return die("staging the penalty history failed");
+                            }
                             if (!v.pl_finish(outp.data(), err)) return die(err);
                             if (fol != nullptr) {   // STRATA_FOLLOW / STRATA_FOLLOW_DIR: the forced continuation stands in for the head's picks
                                 bool valid = true;
