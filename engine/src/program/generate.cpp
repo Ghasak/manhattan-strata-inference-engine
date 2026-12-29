@@ -32604,7 +32604,7 @@ int main(int argc, char** argv) {
             const bool pl_want = pipe && pl_pw >= 2 && pl_snap_ok;
             const char* pl_serial = !pl_want ? nullptr
                                   : hist_n > 0 ? "repetition penalties (penalty_last_n)"
-                                  : mtp.coupled() ? "coupled draft sampling"
+                                  : mtp.coupled() && !strata::core::coupled_pipe_env() ? "coupled draft sampling"
                                   : req_mask ? "a JSON response format (token mask)" : nullptr;
             if (pl_serial != nullptr) {   // said once per reason
                 static std::set<std::string> said;
@@ -32764,6 +32764,10 @@ int main(int argc, char** argv) {
                     }
                     return std::max(1, std::min(T, 1 + avail - from));
                 };
+                // I-051: a coupled draft's own probability says little about its acceptance (both sides use one draw), so the
+                // estimate p_on goes through the acceptance map fitted on traced coupled rounds, where a table is loaded
+                const bool cp_map = req_iso != nullptr && mtp.coupled();
+                auto acc = [&](float q) { return cp_map ? req_iso->q(q) : q; };
                 // B from the chain's outputs: its row 0 is the guess at index `base`, its drafts follow
                 auto make_b = [&](const int32_t* oc, const float* op, int base, int avail, float pa) {
                     B = PW{};
@@ -32776,7 +32780,7 @@ int main(int argc, char** argv) {
                         B.tok[i] = oc[base + i];
                         B.prob[i - 1] = op[base + i];
                     }
-                    B.p_on = pa * op[base];
+                    B.p_on = pa * acc(op[base]);
                     B.row = cal_row(B.p_on, false);
                     B.go = gate_pass(B.p_on, false);
                     if (force_miss > 0 && ++pl_fm % force_miss == 0) B.tok[0] = B.tok[0] == 0 ? 1 : 0;
@@ -33059,11 +33063,11 @@ int main(int argc, char** argv) {
                                     bool agree = true;
                                     for (int i = 0; i + 1 < A.T; ++i) {
                                         if (oc[i] != A.tok[i + 1]) agree = false;
-                                        pa *= pl_agree ? op[i] : A.prob[i];
+                                        pa *= acc(pl_agree ? op[i] : A.prob[i]);
                                     }
                                     if (pl_agree && !agree) pa = -1.0f;
                                 } else {
-                                    for (int i = 0; i + 1 < A.T; ++i) pa *= A.prob[i];
+                                    for (int i = 0; i + 1 < A.T; ++i) pa *= acc(A.prob[i]);
                                 }
                                 return pa;
                             };
@@ -33092,7 +33096,7 @@ int main(int argc, char** argv) {
                                     for (int j = base + 1; j < k; ++j)
                                         if (op[j] < (float) req_spec_min_p) { cut = true; break; }
                                 decided = cut || k >= base + S_mtp || k >= chain_cap ||
-                                          !gate_pass(std::max(0.0f, a_whole()) * op[base], false);
+                                          !gate_pass(std::max(0.0f, a_whole()) * acc(op[base]), false);
                             } else if (r == 1) {
                                 // a fresh A that took every draft: B's row 0 is one step on, wanted only while A's own
                                 // chance can still pass the gate

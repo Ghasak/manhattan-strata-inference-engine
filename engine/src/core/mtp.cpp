@@ -2458,7 +2458,7 @@ bool MtpDrafter::record_round_body(int T, bool coupled, cudaStream_t cs, std::st
     fused_select_done_ = false;
     if (ok) g_mp.stamp(16, cs);
     g_mp.base = -1;
-    if (ok && force_on_ && !coupled) force_token(tok_, m_force_, 0, cs);   // chain_launch: step 1's input
+    if (ok && force_on_ && (!coupled || coupled_pipe_env())) force_token(tok_, m_force_, 0, cs);   // chain_launch: step 1's input
     return ok;
 }
 
@@ -2504,7 +2504,7 @@ bool MtpDrafter::record_step_body(int j, bool coupled, cudaStream_t cs, std::str
     fused_select_done_ = false;
     if (ok) g_mp.stamp(16, cs);
     g_mp.base = -1;
-    if (ok && force_on_ && !coupled) force_token(tok_, m_force_, j, cs);   // chain_launch: step j+1's input
+    if (ok && force_on_ && (!coupled || coupled_pipe_env())) force_token(tok_, m_force_, j, cs);   // chain_launch: step j+1's input
     return ok;
 }
 
@@ -3280,12 +3280,14 @@ bool MtpDrafter::prepare_chain(std::string& err) {
     if (!force_on_ || h_force_ == nullptr) { err = "mtp: chains need set_force_capture before load"; return false; }
     if (!owns_arena_) { err = "mtp: async chains require a private scratch arena"; return false; }
     const int n_tiers = vocab_tier_.enabled() ? 2 : 1;
-    for (int tr = 0; tr < n_tiers; ++tr) {
-        for (int T = 1; T <= max_t_; ++T)
-            if (!capture_round(T, false, tr, err)) return false;
-        for (int j = 1; j <= max_t_ - 2; ++j)
-            if (!capture_step(j, false, tr, err)) return false;
-    }
+    // I-051: the coupled graphs too, so that no capture (it syncs the stream) falls into a request
+    for (int cp = 0; cp <= (coupled_ok_ && coupled_pipe_env() ? 1 : 0); ++cp)
+        for (int tr = 0; tr < n_tiers; ++tr) {
+            for (int T = 1; T <= max_t_; ++T)
+                if (!capture_round(T, cp != 0, tr, err)) return false;
+            for (int j = 1; j <= max_t_ - 2; ++j)
+                if (!capture_step(j, cp != 0, tr, err)) return false;
+        }
     if (ev_chain_ == nullptr && cudaEventCreateWithFlags(&ev_chain_, cudaEventDisableTiming) != cudaSuccess) {
         err = "mtp: event creation failed";
         return false;
@@ -3315,9 +3317,14 @@ bool MtpDrafter::chain_launch(int T, const int32_t* tokens, int64_t p, int a, co
         return false;
     }
     const int tier = vocab_tier_.step_round(tokens, T);
-    if (round_exec_[tier][T] == nullptr) { err = "mtp: chain graphs not prepared"; return false; }
+    // I-051: a sampled request drafts with the target's own draws (the step records hold the same cells as in draft(),
+    // so draft j's counter is that of the row that verifies it)
+    const bool cp = coupled_active_ && coupled_pipe_env();
+    const cudaGraphExec_t* const step_exec = cp ? step_exec_c_[tier] : step_exec_[tier];
+    const cudaGraphExec_t round_exec = cp ? round_exec_c_[tier][T] : round_exec_[tier][T];
+    if (round_exec == nullptr) { err = "mtp: chain graphs not prepared"; return false; }
     for (int j = 1; j < n_out; ++j)
-        if (step_exec_[tier][j] == nullptr) { err = "mtp: chain graphs not prepared"; return false; }
+        if (step_exec[j] == nullptr) { err = "mtp: chain graphs not prepared"; return false; }
     const Clock::time_point t0 = Clock::now();
     if (st_.shared_kv) {
         const int64_t end_c = std::min<int64_t>(st_.max_cells, std::max<int64_t>(p + T, p + a + max_t_ - 1));
@@ -3344,11 +3351,12 @@ bool MtpDrafter::chain_launch(int T, const int32_t* tokens, int64_t p, int a, co
     std::atomic_thread_fence(std::memory_order_seq_cst);
     if (!stage_source_R(T, err)) return false;
     chain_tier_ = tier;
+    chain_cp_ = cp;
     chain_early_ = std::max(0, std::min(n_early, n_out));
-    bool ok = cudaGraphLaunch(round_exec_[tier][T], cs_) == cudaSuccess;
+    bool ok = cudaGraphLaunch(round_exec, cs_) == cudaSuccess;
     if (ok && chain_early_ >= 1) ok = cudaEventRecord(ev_step_[0], cs_) == cudaSuccess;
     for (int j = 1; ok && j < n_out; ++j) {
-        ok = cudaGraphLaunch(step_exec_[tier][j], cs_) == cudaSuccess;
+        ok = cudaGraphLaunch(step_exec[j], cs_) == cudaSuccess;
         if (ok && j < chain_early_) ok = cudaEventRecord(ev_step_[j], cs_) == cudaSuccess;
     }
     if (!ok || cudaEventRecord(ev_chain_, cs_) != cudaSuccess) {
@@ -3372,13 +3380,14 @@ bool MtpDrafter::chain_extend(int n_out, std::string& err) {
     if (chain_n_ < 1 || n_out <= chain_n_) return true;
     if (!decode_ready(err)) return false;
     if (n_out > max_t_ - 1 || chain_early_ != chain_n_) { err = "mtp: chain arguments out of range"; return false; }
+    const cudaGraphExec_t* const step_exec = chain_cp_ ? step_exec_c_[chain_tier_] : step_exec_[chain_tier_];
     for (int j = chain_n_; j < n_out; ++j)
-        if (step_exec_[chain_tier_][j] == nullptr) { err = "mtp: chain graphs not prepared"; return false; }
+        if (step_exec[j] == nullptr) { err = "mtp: chain graphs not prepared"; return false; }
     const Clock::time_point t0 = Clock::now();
     if (!chain_live_) steps_seen_ = chain_n_;   // an ended chain's outputs are all in chain_tok_ (chain_poll)
     bool ok = true;
     for (int j = chain_n_; ok && j < n_out; ++j)
-        ok = cudaGraphLaunch(step_exec_[chain_tier_][j], cs_) == cudaSuccess && cudaEventRecord(ev_step_[j], cs_) == cudaSuccess;
+        ok = cudaGraphLaunch(step_exec[j], cs_) == cudaSuccess && cudaEventRecord(ev_step_[j], cs_) == cudaSuccess;
     if (!ok || cudaEventRecord(ev_chain_, cs_) != cudaSuccess) {
         err = std::string("mtp chain: ") + cudaGetErrorString(cudaGetLastError());
         return false;
