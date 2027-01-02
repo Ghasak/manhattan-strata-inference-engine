@@ -11,7 +11,7 @@ Fork statement and license: [`MANHATTAN.md`](../../MANHATTAN.md). How changes an
 | Host link | PCIe through a Linux container; GPU peer-to-peer reports success but copies zeros, so every GPU hand-off goes through pinned host memory |
 | Toolchain | CUDA 12.9, CMake + Ninja, `CMAKE_CUDA_ARCHITECTURES=60-real;70-real`, `STRATA_EXPERIMENTAL_SM60=ON` |
 | Card order | `CUDA_DEVICE_ORDER=PCI_BUS_ID`; the four P100s first, the two V100s last (the last card carries the output head and the MTP drafter) |
-| Models | Live (v0.4.0): Qwen3.8-Flash-Next **UD-IQ4_XS** on the main `strata` engine, 262,144 context, one writer with 20 parked chats. Rollback (v0.2.4): NemoChonk-Nano-95B-A7B (Mistral 5 Nano) CHiPS-Abliterated **UD-Q4_K_XL** GGUF (2 shards, 53.4 GB) + `mmproj-BF16.gguf` (vision) + `mtp-…-Q8_0.gguf` (drafter) + `tekken.json` / `params.json` (tokenizer) on `strata-nemochonk` |
+| Models | Live (v0.5.0): Qwen3.8-Flash-Next **UD-IQ4_XS** on the main `strata` engine, 262,144 context, one writer with 20 parked chats. Rollback (v0.2.4): NemoChonk-Nano-95B-A7B (Mistral 5 Nano) CHiPS-Abliterated **UD-Q4_K_XL** GGUF (2 shards, 53.4 GB) + `mmproj-BF16.gguf` (vision) + `mtp-…-Q8_0.gguf` (drafter) + `tekken.json` / `params.json` (tokenizer) on `strata-nemochonk` |
 
 Every expert stays in VRAM on this layout (14,848 / 14,848, no host-RAM experts).
 
@@ -32,7 +32,7 @@ to the old profile if the new one does not come up).
 
 ## 3. Run (engine flags used on the rig)
 
-Live (v0.4.0) is Qwen3.8-Flash-Next on the main `strata` engine (262,144 context, one writer with 20 parked chats); the flags
+Live (v0.5.0) is Qwen3.8-Flash-Next on the main `strata` engine (262,144 context, one writer with 20 parked chats); the flags
 below are the `strata-nemochonk` (Mistral 5 Nano) run.
 
 ```
