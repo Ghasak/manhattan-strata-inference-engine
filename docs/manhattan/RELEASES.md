@@ -11,7 +11,8 @@ format. The upstream base is recorded in every row.
 
 | Version | Date | Upstream base | Model(s) | Headline | Enhancements | Rig build / profile | Status |
 |---|---|---|---|---|---|---|---|
-| [v0.4.0](#v040) | 2026-12-28 | Strata v0.2.44 (`464a7bde`) | Qwen3.8-Flash-Next UD-IQ4_XS + NemoChonk-Nano-95B-A7B | Upstream Strata v0.2.42 to v0.2.44 merged, all our changes kept; repeatable upstream sync tool and log | E-029, E-030 | build-024 / profile-026 (Flash-Next), profile-027 (NemoChonk) | **live** (since 2026-12-28) |
+| [v0.5.0](#v050) | 2027-01-02 | Strata v0.2.49 (`3a78c82f`) | Qwen3.8-Flash-Next UD-IQ4_XS + NemoChonk-Nano-95B-A7B | Upstream Strata v0.2.45 to v0.2.49 merged; learned draft stop rule and penalties inside the pipeline get their first tag | E-031 … E-033 | build-027 / profile-032 (Flash-Next) | **live** (since 2027-01-02) |
+| [v0.4.0](#v040) | 2026-12-28 | Strata v0.2.44 (`464a7bde`) | Qwen3.8-Flash-Next UD-IQ4_XS + NemoChonk-Nano-95B-A7B | Upstream Strata v0.2.42 to v0.2.44 merged, all our changes kept; repeatable upstream sync tool and log | E-029, E-030 | build-024 / profile-026 (Flash-Next), profile-027 (NemoChonk) | released |
 | [v0.3.1](#v031) | 2026-12-28 | Strata v0.2.41 (`b931c306`) | as v0.3.0 | Documents, README speed figures, all-core builds; no engine change | — | none (the rig runs v0.3.0) | released |
 | [v0.3.0](#v030) | 2026-12-28 | Strata v0.2.41 (`b931c306`) | Qwen3.8-Flash-Next UD-IQ4_XS (main engine) + NemoChonk-Nano-95B-A7B (unchanged) | Flash-Next prompts on P100: FP16 / FP32 expert tiles; Q5_0 and Q6_K decode kernels; one build with both engines | E-024 … E-028 | build-023 / profile-025 | rollback (live 2026-12-28 from 00:57 JST) |
 | [v0.2.4](#v024) | 2026-12-25 | Strata v0.2.41 (`b931c306`) | NemoChonk-Nano-95B-A7B (Mistral 5 Nano) | Copy (lookup) drafts behind a measured cost gate, on by default with MTP | E-023 | build-022 / profile-024 | rollback (since 2026-12-28) |
@@ -22,6 +23,26 @@ format. The upstream base is recorded in every row.
 | [v0.0.1](#v001) | 2026-12-24 | Strata v0.2.41 (`b931c306`) | NemoChonk-Nano-95B-A7B (Mistral 5 Nano) | First release: 6-card P100 + V100 support for the nc engine | E-001 … E-012 | build-016 / profile-019 | superseded |
 
 ---
+
+## v0.5.0
+
+*2027-01-02 · tag `manhattan-v0.5.0` · release from `develop` (`release/v0.5.0`) · upstream base Strata v0.2.49 (`3a78c82f`).*
+
+**Why:** more reliable chats from upstream, and a tag for the engine changes the rig has run since 2026-12-28 without one. 1,176 upstream
+commits merged; four files conflicted. What upstream brings and how each conflict was resolved: [UPSTREAM_SYNC.md](UPSTREAM_SYNC.md#v0249).
+
+| ID | Change | Area | Files | Switch |
+|---|---|---|---|---|
+| E-031 | Upstream Strata v0.2.49: thinking restored only into its exact conversation (replaces E-012), NemoChonk tool-call repairs, fair waiting line, thinking-end fixes, copy-draft re-probe | front end, main engine | see the sync log | — |
+| E-032 | I-048: learned stop rule for the MTP draft chain, used with `--spec 3`; idea from Megla123/Scream-P100 (MIT). Measured 2026-12-28: short prompts +3.4 % writing speed | main engine | `spec/stop_iso.hpp`, `window_rule.hpp`, `generate.cpp`, `tools/manhattan/stop_iso_fit.py` | opt-in `STRATA_MTP_STOP_ISO=<table>` |
+| E-033 | I-052: presence / repetition penalties inside the overlapped two-window loop. Measured 2026-12-29: requests without thinking 66.5–66.9 → 87.0 tok/s | main engine | `generate.cpp` | opt-in `STRATA_PIPELINE_PENALTY=1` |
+
+Also in the code, off by default, measured without a gain: I-051 (`STRATA_SPEC_COUPLED_PIPE=1`), I-053 (`STRATA_PIPELINE_DEPTH=3`).
+
+**Changed defaults from upstream:** `think_eos_ban` (Flash-Next) and `tool_markup_retry` (NemoChonk) are on unless the config turns them off.
+
+**Limits:** upstream claims no speed-up for these two models. NemoChonk was not run with this release: one math step (GDP sums) is written in a
+new order, so its last bits may differ.
 
 ## v0.4.0
 
