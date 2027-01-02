@@ -19,7 +19,7 @@ idea ─► IDEAS.md row ─► feature branch ─► lead writes code + unit te
 | Engine code (`engine/`, kernels, planner, flags) | **the lead engineer, personally** | No helper agent writes or edits engine code. The lead reads every line it ships. |
 | Unit tests and micro-benches for that code | the lead | Written in the same change as the code. |
 | Profiling runs, flag sweeps, long benches | helper agents may run them | They run the lead's scripts and report raw numbers; the lead re-reads the deciding lines. |
-| Builds from a tag (release builds) | helper agent or lead | Only with `tools/manhattan/build-nc.sh` into a new directory. |
+| Builds from a tag (release builds) | helper agent or lead | Only with `tools/manhattan/build-all.sh` (both engines) or `tools/manhattan/build-nc.sh` (the nc engine only) into a new directory — never a reused one. |
 | Docs, trackers, release-note drafts, record keeping | helper agents | The lead reviews and commits. Numbers come from raw logs, never from memory. |
 | Switching the live service | the lead | Only with an automatic-rollback script (§9), only after the gate passes and the owner says ship. |
 
@@ -210,7 +210,7 @@ ratio `r` went 62 → 600 after the tiled kernels, +34 % PP at 28k with no code 
 |---|---|
 | `tools/manhattan/build-all.sh` | build both engines into a new dir: `bin/strata`, `bin/strata-nemochonk`, `nc_unit_test`, parity tools, `SHA256SUMS` |
 | `tools/manhattan/build-nc.sh` | build `strata-nemochonk` + `nc_unit_test` into a new dir, writes `BUILD_INFO.md` |
-| `tools/manhattan/rig/dm-model` | switch the served model (`flashnext | mistral | status`): one symlink + restart, back to the old profile on failure |
+| `tools/manhattan/rig/dm-model` | switch the served model (`flashnext \| mistral \| status`): one symlink + restart, back to the old profile on failure |
 | `tools/manhattan/rig.env` | model paths, GPU order, split, unit-test cards of this rig |
 | `tools/manhattan/ab-nc.sh` | same-session decode A/B (+ unit tests, greedy text, prefill) |
 | `tools/manhattan/draft_vocab.py` | build the MTP draft-head token list from a text corpus |

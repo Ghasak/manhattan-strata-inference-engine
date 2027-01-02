@@ -59,7 +59,7 @@ git checkout develop && git pull && git checkout -b release/vX.Y.Z
 gh pr create --base master  --head release/vX.Y.Z --title "Release vX.Y.Z"
 gh pr merge --merge                                   # then tag the merge commit on master:
 git checkout master && git pull && git tag -a manhattan-vX.Y.Z -m "Manhattan vX.Y.Z" && git push origin manhattan-vX.Y.Z
-gh release create vX.Y.Z --notes-file <notes>
+gh release create manhattan-vX.Y.Z --notes-file <notes>
 gh pr create --base develop --head release/vX.Y.Z --title "Back-merge release vX.Y.Z" && gh pr merge --merge --delete-branch
 
 # a hotfix: the same as a release, but branch from master: git checkout -b hotfix/vX.Y.Z master
@@ -74,6 +74,6 @@ git push origin upstream/main:upstream-main          # mirror only, never a pull
 
 Taking a new upstream release into our code is a feature: see [UPSTREAM_SYNC.md](UPSTREAM_SYNC.md).
 
-> **Tag names.** The fork carries upstream's own tags `v0.1.0` … `v0.2.41`. Our release numbers start again at 0.x, so
+> **Tag names.** The fork carries upstream's own tags `v0.1.0` … `v0.2.49`. Our release numbers start again at 0.x, so
 > from v0.1.0 our release tags use the prefix `manhattan-` (`manhattan-v0.1.0`); `v0.0.1` did not collide and stays.
 > `MANHATTAN_VERSION` holds the plain number (`0.1.0`).
