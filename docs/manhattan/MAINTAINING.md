@@ -10,7 +10,7 @@ recorded in **[RELEASES.md](RELEASES.md)**, ideas in **[IDEAS.md](IDEAS.md)**.
 
 | Item | Meaning |
 |---|---|
-| `master` | released states only, tagged `manhattan-vX.Y.Z` (first: `v0.0.1`; from v0.1.0 the `manhattan-` prefix, because upstream tags `v0.1.0` … `v0.2.41` live in the fork too); the default branch |
+| `master` | released states only, tagged `manhattan-vX.Y.Z` (first: `v0.0.1`; from v0.1.0 the `manhattan-` prefix, because upstream tags `v0.1.0` … `v0.2.49` live in the fork too); the default branch |
 | `develop` | the next release |
 | `feature/*`, `release/vX.Y.Z`, `hotfix/vX.Y.Z` | short-lived, merged by pull request |
 | `upstream-main` | mirror of `Niko1221/Strata` `main` |
@@ -59,10 +59,11 @@ An upstream move is at least a MINOR release; record the new base in [RELEASES.m
 | Gate | Pass |
 |---|---|
 | `nc_unit_test` on one P100 and one V100 (`CUDA_VISIBLE_DEVICES=<one card>`) | `ALL UNIT TESTS: PASS` |
+| `native_i8_parity` (the main engine's int8 prompt-expert tiles) on one P100 and one V100 | `native_i8_parity: all ok` |
 | Chat check: `--chat "What is the capital of France? Answer in one word." --reasoning none --temp 0 --gen 16` | `Paris` |
 | Greedy text, new build vs the previous build (`--temp 0 --gen 256`, two runs each) | same text (near-ties may flip; compare against the same build's repeat) |
 | Speed A/B vs the previous build, same session: drafter off greedy, MTP depth 2 at temp 1.0, and `--bench --pp 7210,28302` | not slower |
-| `python -m unittest serve.test_restore_reasoning` in `terminal/` (front-end changes) | OK |
+| Front-end tests in `terminal/`: `test_server`, `test_restore_reasoning`, `test_reasoning_isolation` and every `test_nemochonk*` module (the set run for v0.5.0) | OK (v0.5.0: 801 tests, 0 failures, 17 skipped) |
 | On the service: `/health` 200 from the new process, all experts in VRAM, parking line in the log, a text and a picture request, a 4-chat parking round trip | pass |
 
 ## 5. Lessons from the rig
@@ -70,3 +71,7 @@ An upstream move is at least a MINOR release; record the new base in [RELEASES.m
 - Wait for the cards to cool before each long read: a hot P100 falls from 1,328 MHz to about 600 and slows the whole pipeline.
 - Keep the per-layer-embedding (PLE) shard on NVMe: on SAS it gave 99 rows per second and about 22 tokens per second of writing.
 - Never run a build beside a timed test.
+- Give the kernel checks a long time limit: a 120 s limit stopped a good check on 2027-01-02 and cost a retry. `native_i8_parity`
+  and `nc_unit_test` were run with `timeout 900` at the v0.5.0 ship.
+- Use a CMake new enough for CUDA 20 (the system CMake 3.25 is too old; it failed the CUDA compiler check on 2027-01-02). Pass
+  it and Ninja through `CMAKE=<path>` and `NINJA=<path>`; `build-all.sh` and `build-nc.sh` read both from the environment.

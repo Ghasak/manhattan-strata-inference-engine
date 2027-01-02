@@ -9,30 +9,79 @@
 
 | | |
 |---|---|
-| **Current release** | [v0.5.0](docs/manhattan/RELEASES.md#v050) — 2027-01-02 (upstream Strata v0.2.49 merged; live) |
+| **Current release** | [v0.5.1](docs/manhattan/RELEASES.md#v051) — 2027-01-02, documents only. The rig runs [v0.5.0](docs/manhattan/RELEASES.md#v050): the engine code is the same |
 | **Upstream base** | Strata v0.2.49 (`3a78c82f`), see the [sync log](docs/manhattan/UPSTREAM_SYNC.md) |
-| **Models** | Live: Qwen3.8-Flash-Next UD-IQ4_XS on the main `strata` engine (262,144 context, one writer + 20 parked chats in RAM). Rollback: NemoChonk-Nano-95B-A7B (Mistral 5 Nano), UD-Q4_K_XL GGUF + vision (`mmproj`) + MTP drafter on `strata-nemochonk` |
-| **Cards** | 4 × Tesla P100 (12 / 16 GB) + 2 × Tesla V100-16GB |
-| **Headline** | Flash-Next 98k-token prompt read at **2,610 tok/s**, first token **37.77 s** (v0.2.4: 1,684 tok/s, 58.50 s); 28.5k: **2,145 tok/s**, **13.36 s**; 758 tokens: **456 tok/s**, first token **1.68 s** (HTTP, temp 1.0 / top_p 0.95, shipped settings) |
+| **Live model** | Qwen3.8-Flash-Next UD-IQ4_XS on the main `strata` engine: 262,144-token context, one writer + 20 parked chats in RAM, pictures |
+| **Second model** | NemoChonk-Nano-95B-A7B (Mistral 5 Nano) UD-Q4_K_XL on `strata-nemochonk`: 1,048,576-token context, pictures; one command away (`dm-model mistral`), not yet run with v0.5.0 |
+| **Cards** | 4 × Tesla P100 (one 12 GB, three 16 GB) + 2 × Tesla V100-16GB |
+| **Speed, live server** | Writing **79 tok/s** (17 requests pooled). Reading a 98k-token prompt: **2,583 tok/s**, first token after **38.0 s**; 28k: **2,081 tok/s**, **13.5 s**; about 680 tokens: **1.6–1.7 s** (v0.5.0, 2027-01-02, one pass) |
 
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="docs/manhattan/figures/fig1-system-dark.svg">
-  <img src="docs/manhattan/figures/fig1-system-light.svg" alt="Figure 1: request path from clients through the serve front end and the strata-nemochonk engine to six GPUs, with host-RAM conversation parking" width="100%">
+  <img src="docs/manhattan/figures/fig1-system-light.svg" alt="Figure 1: request path from clients through the serve front end to one of two engines, strata for Qwen3.8-Flash-Next (live) or strata-nemochonk for Mistral 5 Nano, then to six GPUs, with chats parked in host RAM" width="100%">
 </picture>
+
+*Figure 1. The way of a request. One engine runs at a time; `dm-model` switches between them.*
 
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="docs/manhattan/figures/fig2-gpus-dark.svg">
-  <img src="docs/manhattan/figures/fig2-gpus-light.svg" alt="Figure 2: the 40 blocks over four P100 and two V100 cards, with a pinned host bridge between stages" width="100%">
+  <img src="docs/manhattan/figures/fig2-gpus-light.svg" alt="Figure 2: how the 48 blocks of Flash-Next and the 40 blocks of Mistral 5 Nano are split over four P100 and two V100 cards, with a pinned host bridge between stages" width="100%">
 </picture>
 
-## Flash-Next on the main `strata` engine (live, v0.3.0)
+*Figure 2. How each model is split over the six cards.*
 
-Qwen3.8-Flash-Next UD-IQ4_XS runs on all six cards from the main `strata` engine: context 262,144, one writer with 20 parked chats
-in RAM (100 GiB, parked from 1,024 tokens). Shipped settings: `--prefill 3072`, `--prefill-pipe 1200`, `STRATA_HGEMM_SM60=3`,
-`STRATA_SELECT_SIMT=1`, `STRATA_TOPK_ACTIVE_ANY=1`, `STRATA_TOPK_STREAM=0`, `STRATA_I8_HALF2=1`. 20-chat parking test on the live
-engine: 20 of 20; answer check: 8 of 8.
+## What is new in v0.5.0
 
-### Speed
+| | Change | What you notice | For |
+|---|---|---|---|
+| E-031 | Thinking text goes back only into its exact conversation (upstream #11459, replaces our E-012) | no mix-up between chats | both |
+| E-031 | Fair waiting line: arrival order, and only unread tokens count | a new long chat does not push others back | both |
+| E-031 | A quoted `</think>` no longer ends the thinking early | fewer lost answers | Flash-Next |
+| E-031 | Broken tool calls are repaired (a stray `}`, an unescaped quote) | fewer failed tool calls | Mistral |
+| E-032 | Learned stop rule for the draft chain, with `--spec 3` | short prompts: writing +3.4 % | Flash-Next |
+| E-033 | Presence and repetition penalties inside the overlapped loop | requests without thinking: writing +30 % | Flash-Next |
+
+E-031 is upstream Strata v0.2.45 to v0.2.49: 1,176 commits, four files in conflict ([how each was resolved](docs/manhattan/UPSTREAM_SYNC.md#v0249)).
+It brings no speed-up for these two models on these cards. E-032 and E-033 ran on the rig since 2026-12-28 and 2026-12-29; v0.5.0 is their first tag.
+
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="docs/manhattan/figures/fig10-writing-steps-dark.svg">
+  <img src="docs/manhattan/figures/fig10-writing-steps-light.svg" alt="Figure 10: writing speed before and after E-033 (requests without thinking, 66.7 to 87.0 tokens per second) and E-032 (short prompts, 84.05 to 86.90)" width="100%">
+</picture>
+
+*Figure 10. The two writing-speed steps, measured on different prompt sets.*
+
+## Flash-Next on the main `strata` engine (live)
+
+Shipped settings: `--prefill 3072`, `--prefill-pipe 1200`, `--spec 3`, `--spec-min-p 0`, `--pipeline-windows 2`, `STRATA_HGEMM_SM60=3`,
+`STRATA_SELECT_SIMT=1`, `STRATA_TOPK_ACTIVE_ANY=1`, `STRATA_TOPK_STREAM=0`, `STRATA_I8_HALF2=1`, `STRATA_MTP_STOP_ISO=<table>`,
+`STRATA_PIPELINE_PENALTY=1`. Chats are parked in RAM from 1,024 tokens (100 GiB, 20 chats). All flags: [docs/manhattan/README.md](docs/manhattan/README.md).
+
+### Speed today (v0.5.0, live server, 2027-01-02)
+
+The same prompts and seeds ran on the build before (v0.4.0 code + E-032 + E-033) and on v0.5.0. One pass each, 256 output tokens, top_p 0.95,
+temperature 1.0 except in the row that says 0.
+
+| Requests | Prompt read, tok/s | First token, s | Writing, tok/s |
+|---|---|---|---|
+| about 680 tokens, no thinking (4) | 400 → **399** | 1.72 → **1.73** | 77.1 → **78.5** |
+| about 680 tokens, thinking (4) | 426 → **430** | 1.61 → **1.60** | 76.2 → **75.7** |
+| 27,997 tokens (2) | 2,056 → **2,081** | 13.67 → **13.51** | 72.8 → **84.2** |
+| 97,885 tokens (1) | 2,494 → **2,583** | 39.37 → **38.02** | 74.4 → **70.2** |
+| temperature 0 (6) | 356 → **369** | 1.91 → **1.85** | 84.8 → **82.9** |
+| all 17 pooled | 1,727 → **1,771** | 4.92 → **4.80** | 78.6 → **79.3** |
+
+**Same speed within noise; no gain is claimed.** Writing speed follows draft luck, and the P100s were 8 to 17 °C cooler in the second run, which
+helps reading. A parked chat answers again after 0.56 s.
+
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="docs/manhattan/figures/fig9-v050-check-dark.svg">
+  <img src="docs/manhattan/figures/fig9-v050-check-light.svg" alt="Figure 9: prompt read speed and writing speed of v0.5.0 against the build before it on the same prompts; the same within noise" width="100%">
+</picture>
+
+*Figure 9. v0.5.0 against the build before it, same prompts.*
+
+### How the prompt speed was won (v0.3.0, 2026-12-28)
 
 | Prompt tokens | v0.2.4 code, old settings | v0.3.0 shipped settings | Change |
 |---|---|---|---|
@@ -40,10 +89,8 @@ engine: 20 of 20; answer check: 8 of 8.
 | 28,545 (n = 2) | 1,266 tok/s, 22.60 s | **2,145 tok/s**, **13.36 s** | +69 % PP, −41 % TTFT |
 | 98,283 (n = 2) | 1,684 tok/s, 58.50 s | **2,610 tok/s**, **37.77 s** | +55 % PP, −35 % TTFT |
 
-HTTP front end on the test port, shipped settings, all kernels on, temperature 1.0 / top_p 0.95, 256 output tokens, medians;
-cards at 60 °C or less before each long read. Writing speed at temperature 1.0 moves with draft acceptance and has no proven
-whole-model gain; 2048-token prompt buffers were faster at 28k (2,207 tok/s) and slower at 98k (2,521 tok/s), so they were not
-chosen.
+PP = prompt reading speed, TTFT = time to first token. HTTP front end on the test port, temperature 1.0 / top_p 0.95, 256 output tokens, medians;
+cards at 60 °C or less before each long read.
 
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="docs/manhattan/figures/fig5-flashnext-prompt-dark.svg">
@@ -91,11 +138,12 @@ The prompt-expert path on a P100, one layer (IQ3_XXS / Q5_0, 4,096 tokens):
 
 | Version | Date | Upstream base | Model | Headline | Enhancements | Status |
 |---|---|---|---|---|---|---|
+| [v0.5.1](docs/manhattan/RELEASES.md#v051) | 2027-01-02 | Strata v0.2.49 | as v0.5.0 | Documents and figures for v0.5.0; no engine change | — | released |
 | [v0.5.0](docs/manhattan/RELEASES.md#v050) | 2027-01-02 | Strata v0.2.49 | Qwen3.8-Flash-Next UD-IQ4_XS + NemoChonk-Nano-95B-A7B | Upstream v0.2.45 to v0.2.49 merged; learned draft stop rule, penalties inside the pipeline | E-031 … E-033 | **live** |
-| [v0.4.0](docs/manhattan/RELEASES.md#v040) | 2026-12-28 | Strata v0.2.44 | Qwen3.8-Flash-Next UD-IQ4_XS + NemoChonk-Nano-95B-A7B | Upstream v0.2.42 to v0.2.44 merged, our changes kept; upstream sync tool and log | E-029, E-030 | released |
+| [v0.4.0](docs/manhattan/RELEASES.md#v040) | 2026-12-28 | Strata v0.2.44 | Qwen3.8-Flash-Next UD-IQ4_XS + NemoChonk-Nano-95B-A7B | Upstream v0.2.42 to v0.2.44 merged, our changes kept; upstream sync tool and log | E-029, E-030 | superseded |
 | [v0.3.1](docs/manhattan/RELEASES.md#v031) | 2026-12-28 | Strata v0.2.41 | as v0.3.0 | Documents, speed figures, all-core builds; no engine change | — | released |
-| [v0.3.0](docs/manhattan/RELEASES.md#v030) | 2026-12-28 | Strata v0.2.41 | Qwen3.8-Flash-Next UD-IQ4_XS (main engine) + NemoChonk-Nano-95B-A7B | Flash-Next prompts on P100: FP32 / FP16 expert tiles, Q5_0 and Q6_K decode kernels; one build with both engines | E-024 … E-028 | rollback |
-| [v0.2.4](docs/manhattan/RELEASES.md#v024) | 2026-12-25 | Strata v0.2.41 | NemoChonk-Nano-95B-A7B | Copy (lookup) drafts behind a measured cost gate | E-023 | rollback |
+| [v0.3.0](docs/manhattan/RELEASES.md#v030) | 2026-12-28 | Strata v0.2.41 | Qwen3.8-Flash-Next UD-IQ4_XS (main engine) + NemoChonk-Nano-95B-A7B | Flash-Next prompts on P100: FP32 / FP16 expert tiles, Q5_0 and Q6_K decode kernels; one build with both engines | E-024 … E-028 | superseded |
+| [v0.2.4](docs/manhattan/RELEASES.md#v024) | 2026-12-25 | Strata v0.2.41 | NemoChonk-Nano-95B-A7B | Copy (lookup) drafts behind a measured cost gate | E-023 | superseded |
 | [v0.2.3](docs/manhattan/RELEASES.md#v023) | 2026-12-25 | Strata v0.2.41 | NemoChonk-Nano-95B-A7B | Hotfix: image chats use whole-segment pipelined prefill; 1M context | E-022 | superseded |
 | [v0.2.1](docs/manhattan/RELEASES.md#v021) | 2026-12-25 | Strata v0.2.41 | NemoChonk-Nano-95B-A7B | Hotfix: fast image encoding | E-021 | superseded |
 | [v0.2.0](docs/manhattan/RELEASES.md#v020) | 2026-12-25 | Strata v0.2.41 | NemoChonk-Nano-95B-A7B | Faster decode and long prompts | E-016 … E-020 | superseded |
@@ -105,9 +153,10 @@ The prompt-expert path on a P100, one layer (IQ3_XXS / Q5_0, 4,096 tokens):
 Every release lists its model, enhancements, ideas, files touched and measurements in
 **[docs/manhattan/RELEASES.md](docs/manhattan/RELEASES.md)**.
 
-## Mistral 5 Nano (`strata-nemochonk`) — rollback v0.2.4
+## Mistral 5 Nano (`strata-nemochonk`) — the second model
 
-Mistral 5 Nano runs on the `nc` engine (`strata-nemochonk`), 1M-token context, UD-Q4_K_XL + vision (`mmproj`) + MTP drafter.
+Mistral 5 Nano runs on the `nc` engine (`strata-nemochonk`), 1M-token context, UD-Q4_K_XL + vision (`mmproj`) + MTP drafter. It was last run on
+v0.4.0 code; with v0.5.0 only its unit test ran (pass on a P100 and a V100).
 The speed numbers and figure below belong to **this** model and engine on **v0.2.0** (profile-020, HTTP front end, 2026-12-25,
 temperature 1.0 / top_p 0.95, 256 output tokens); they are not comparable with the Flash-Next numbers above (different model,
 engine and settings).
@@ -146,7 +195,7 @@ in RELEASES.md (MTP depth 2: +13 % vs v0.1.0, +20.8 % for E-016 alone).
 | E-009 | P100 decode kernels (exact fp32 instead of emulated `dp4a`) | +9.9 % decode |
 | E-010 | `--chunk-cap` | option |
 | E-011 | GPU sampling candidates for MTP | +6.6 % decode at temperature 1.0 |
-| E-012 | Thinking restored only into its own conversation | fixes a cross-chat mix-up |
+| E-012 | Thinking restored only into its own conversation | fixed a cross-chat mix-up; replaced by upstream's fix in v0.5.0 (E-031) |
 
 ## Ideas tracker (open)
 
@@ -154,9 +203,7 @@ in RELEASES.md (MTP depth 2: +13 % vs v0.1.0, +20.8 % for E-016 alone).
 |---|---|---|
 | I-002 | V100 tensor-core kernels for the MTP verify experts | +5–10 % decode with MTP |
 | I-004 | CUDA graphs for the 8 DSA blocks | +1–3 % decode |
-| I-007 | Take in upstream Strata releases after v0.2.41 | fixes, new models |
 | I-044 | Smaller picture-encoder working memory (Mistral at 1M) | 4 new pictures at 1M ~40 → ~14 s |
-| I-048 … I-050 | Flash-Next next time: learned draft stop rule, P100 decode attention, `--spec 3` | decode speed |
 | I-018 … I-037 | Other open ideas from Scream-P100 and Strata-V100 ([IDEAS.md](docs/manhattan/IDEAS.md)) | prompt + decode speed |
 
 Done and rejected ideas, with their measurements: **[docs/manhattan/IDEAS.md](docs/manhattan/IDEAS.md)**.
@@ -165,8 +212,8 @@ Done and rejected ideas, with their measurements: **[docs/manhattan/IDEAS.md](do
 
 ```sh
 git clone https://github.com/Ghasak/manhattan-strata-inference-engine.git && cd manhattan-strata-inference-engine
-git checkout manhattan-v0.3.0
-tools/manhattan/build-all.sh /opt/builds/manhattan-v0.3.0     # both engines, all CPU cores, nvcc --threads 2; writes bin/ + BUILD_INFO.md
+git checkout manhattan-v0.5.0
+tools/manhattan/build-all.sh /opt/builds/manhattan-v0.5.0     # both engines, all CPU cores, nvcc --threads 2; writes bin/ + BUILD_INFO.md
 ```
 
 `tools/manhattan/rig/dm-model flashnext | mistral | status` switches the served model (one symlink + restart, back to the old
@@ -176,8 +223,8 @@ profile if the new one does not come up). Run flags, the front-end config and ev
 ## Credits
 
 Techniques borrowed from two MIT projects: [notices/SCREAM-P100-MIT.txt](notices/SCREAM-P100-MIT.txt)
-([Megla123/Scream-P100](https://github.com/Megla123/Scream-P100)) for the P100 FP16 tile technique and the prompt-expert ideas,
-and [notices/STRATA-V100-MIT.txt](notices/STRATA-V100-MIT.txt) ([jmnargi/Strata-V100](https://github.com/jmnargi/Strata-V100))
+([Megla123/Scream-P100](https://github.com/Megla123/Scream-P100)) for the P100 FP16 tile technique, the prompt-expert ideas
+and the learned draft stop rule (E-032), and [notices/STRATA-V100-MIT.txt](notices/STRATA-V100-MIT.txt) ([jmnargi/Strata-V100](https://github.com/jmnargi/Strata-V100))
 for `STRATA_VERIFY_ECAP` (in code, off, never measured here).
 
 ## How we work

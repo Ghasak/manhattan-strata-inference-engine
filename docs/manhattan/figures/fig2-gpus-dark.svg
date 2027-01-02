@@ -1,49 +1,82 @@
-<svg xmlns="http://www.w3.org/2000/svg" width="940" height="270" viewBox="0 0 940 270" role="img" aria-label="Six-card layout: 40 blocks over 4 P100 and 2 V100, pinned host bridge between stages" font-family="-apple-system,BlinkMacSystemFont,'Segoe UI',Helvetica,Arial,sans-serif">
-<title>Six-card layout: 40 blocks over 4 P100 and 2 V100, pinned host bridge between stages</title>
+<svg xmlns="http://www.w3.org/2000/svg" width="940" height="420" viewBox="0 0 940 420" role="img" aria-label="Six-card layouts: Flash-Next (48 blocks, split 7,14,21,28,38) and Mistral 5 Nano at 1M context (40 blocks, split 6,12,18,25,33) over 4 P100 and 2 V100; the last card carries the output head and the MTP drafter; pinned host bridge between stages" font-family="-apple-system,BlinkMacSystemFont,'Segoe UI',Helvetica,Arial,sans-serif">
+<title>Six-card layouts: Flash-Next (48 blocks, split 7,14,21,28,38) and Mistral 5 Nano at 1M context (40 blocks, split 6,12,18,25,33) over 4 P100 and 2 V100; the last card carries the output head and the MTP drafter; pinned host bridge between stages</title>
 <defs><marker id="arr" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0,0 L10,5 L0,10 z" fill="#9c9c9c"/></marker></defs>
-<rect width="940" height="270" rx="10" fill="#191919"/>
-<rect x="20" y="50" width="134" height="150" rx="8" fill="#232629" stroke="#e76624" stroke-width="2"/>
-<text x="87.0" y="78" font-size="14" font-weight="600" fill="#efefef" text-anchor="middle">P100 12 GB</text>
-<text x="87.0" y="104" font-size="13" font-weight="400" fill="#efefef" text-anchor="middle">blocks 0–4</text>
-<text x="87.0" y="128" font-size="13" font-weight="400" fill="#9c9c9c" text-anchor="middle">experts 3.2 GiB</text>
-<text x="87.0" y="152" font-size="13" font-weight="400" fill="#9c9c9c" text-anchor="middle">sm_60 · FP32</text>
-<text x="87.0" y="186" font-size="12" font-weight="400" fill="#9c9c9c" text-anchor="middle">stage 0</text>
-<line x1="156" y1="125" x2="172" y2="125" stroke="#9c9c9c" stroke-width="2" marker-end="url(#arr)"/>
-<rect x="174" y="50" width="134" height="150" rx="8" fill="#232629" stroke="#e76624" stroke-width="2"/>
-<text x="241.0" y="78" font-size="14" font-weight="600" fill="#efefef" text-anchor="middle">P100 16 GB</text>
-<text x="241.0" y="104" font-size="13" font-weight="400" fill="#efefef" text-anchor="middle">blocks 5–10</text>
-<text x="241.0" y="128" font-size="13" font-weight="400" fill="#9c9c9c" text-anchor="middle">experts 8.0 GiB</text>
-<text x="241.0" y="152" font-size="13" font-weight="400" fill="#9c9c9c" text-anchor="middle">sm_60 · FP32</text>
-<text x="241.0" y="186" font-size="12" font-weight="400" fill="#9c9c9c" text-anchor="middle">stage 1</text>
-<line x1="310" y1="125" x2="326" y2="125" stroke="#9c9c9c" stroke-width="2" marker-end="url(#arr)"/>
-<rect x="328" y="50" width="134" height="150" rx="8" fill="#232629" stroke="#e76624" stroke-width="2"/>
-<text x="395.0" y="78" font-size="14" font-weight="600" fill="#efefef" text-anchor="middle">P100 16 GB</text>
-<text x="395.0" y="104" font-size="13" font-weight="400" fill="#efefef" text-anchor="middle">blocks 11–16</text>
-<text x="395.0" y="128" font-size="13" font-weight="400" fill="#9c9c9c" text-anchor="middle">experts 6.4 GiB</text>
-<text x="395.0" y="152" font-size="13" font-weight="400" fill="#9c9c9c" text-anchor="middle">sm_60 · FP32</text>
-<text x="395.0" y="186" font-size="12" font-weight="400" fill="#9c9c9c" text-anchor="middle">stage 2</text>
-<line x1="464" y1="125" x2="480" y2="125" stroke="#9c9c9c" stroke-width="2" marker-end="url(#arr)"/>
-<rect x="482" y="50" width="134" height="150" rx="8" fill="#232629" stroke="#e76624" stroke-width="2"/>
-<text x="549.0" y="78" font-size="14" font-weight="600" fill="#efefef" text-anchor="middle">P100 16 GB</text>
-<text x="549.0" y="104" font-size="13" font-weight="400" fill="#efefef" text-anchor="middle">blocks 17–22</text>
-<text x="549.0" y="128" font-size="13" font-weight="400" fill="#9c9c9c" text-anchor="middle">experts 8.0 GiB</text>
-<text x="549.0" y="152" font-size="13" font-weight="400" fill="#9c9c9c" text-anchor="middle">sm_60 · FP32</text>
-<text x="549.0" y="186" font-size="12" font-weight="400" fill="#9c9c9c" text-anchor="middle">stage 3</text>
-<line x1="618" y1="125" x2="634" y2="125" stroke="#9c9c9c" stroke-width="2" marker-end="url(#arr)"/>
-<rect x="636" y="50" width="134" height="150" rx="8" fill="#232629" stroke="#338ced" stroke-width="2"/>
-<text x="703.0" y="78" font-size="14" font-weight="600" fill="#efefef" text-anchor="middle">V100 16 GB</text>
-<text x="703.0" y="104" font-size="13" font-weight="400" fill="#efefef" text-anchor="middle">blocks 23–31</text>
-<text x="703.0" y="128" font-size="13" font-weight="400" fill="#9c9c9c" text-anchor="middle">experts 11.2 GiB</text>
-<text x="703.0" y="152" font-size="13" font-weight="400" fill="#9c9c9c" text-anchor="middle">sm_70 · FP16 TC</text>
-<text x="703.0" y="186" font-size="12" font-weight="400" fill="#9c9c9c" text-anchor="middle">stage 4</text>
-<line x1="772" y1="125" x2="788" y2="125" stroke="#9c9c9c" stroke-width="2" marker-end="url(#arr)"/>
-<rect x="790" y="50" width="134" height="150" rx="8" fill="#232629" stroke="#338ced" stroke-width="2"/>
-<text x="857.0" y="78" font-size="14" font-weight="600" fill="#efefef" text-anchor="middle">V100 16 GB</text>
-<text x="857.0" y="104" font-size="13" font-weight="400" fill="#efefef" text-anchor="middle">blocks 32–39</text>
-<text x="857.0" y="128" font-size="13" font-weight="400" fill="#9c9c9c" text-anchor="middle">experts 9.6 GiB</text>
-<text x="857.0" y="152" font-size="13" font-weight="400" fill="#9c9c9c" text-anchor="middle">+ head + MTP</text>
-<text x="857.0" y="186" font-size="12" font-weight="400" fill="#9c9c9c" text-anchor="middle">stage 5</text>
-<text x="470" y="232" font-size="13" font-weight="400" fill="#9c9c9c" text-anchor="middle">Between stages: pinned host bridge (GPU peer-to-peer copies zeros on this host, E-003)</text>
-<text x="470" y="254" font-size="13" font-weight="400" fill="#9c9c9c" text-anchor="middle">Prefill: stage i−1 reads chunk k+1 while stage i reads chunk k (E-004, E-006) · all 14,848 experts in VRAM</text>
-<text x="20" y="26" font-size="13" font-weight="600" fill="#9c9c9c" text-anchor="start">Figure 2 — six-card layout (split 5,11,17,23,32)</text>
+<rect width="940" height="420" rx="10" fill="#191919"/>
+<text x="20" y="54" font-size="13" font-weight="600" fill="#9c9c9c" text-anchor="start">Qwen3.8-Flash-Next — live: 48 blocks, split 7,14,21,28,38 · 24,568 of 24,576 experts on the cards</text>
+<rect x="20" y="64" width="134" height="120" rx="8" fill="#232629" stroke="#e76624" stroke-width="2"/>
+<text x="87.0" y="90" font-size="14" font-weight="600" fill="#efefef" text-anchor="middle">P100 12 GB</text>
+<text x="87.0" y="118" font-size="13" font-weight="400" fill="#efefef" text-anchor="middle">blocks 0–6</text>
+<text x="87.0" y="140" font-size="12" font-weight="400" fill="#9c9c9c" text-anchor="middle">sm_60</text>
+<text x="87.0" y="174" font-size="12" font-weight="400" fill="#9c9c9c" text-anchor="middle">stage 0</text>
+<line x1="156" y1="124" x2="172" y2="124" stroke="#9c9c9c" stroke-width="2" marker-end="url(#arr)"/>
+<rect x="174" y="64" width="134" height="120" rx="8" fill="#232629" stroke="#e76624" stroke-width="2"/>
+<text x="241.0" y="90" font-size="14" font-weight="600" fill="#efefef" text-anchor="middle">P100 16 GB</text>
+<text x="241.0" y="118" font-size="13" font-weight="400" fill="#efefef" text-anchor="middle">blocks 7–13</text>
+<text x="241.0" y="140" font-size="12" font-weight="400" fill="#9c9c9c" text-anchor="middle">sm_60</text>
+<text x="241.0" y="174" font-size="12" font-weight="400" fill="#9c9c9c" text-anchor="middle">stage 1</text>
+<line x1="310" y1="124" x2="326" y2="124" stroke="#9c9c9c" stroke-width="2" marker-end="url(#arr)"/>
+<rect x="328" y="64" width="134" height="120" rx="8" fill="#232629" stroke="#e76624" stroke-width="2"/>
+<text x="395.0" y="90" font-size="14" font-weight="600" fill="#efefef" text-anchor="middle">P100 16 GB</text>
+<text x="395.0" y="118" font-size="13" font-weight="400" fill="#efefef" text-anchor="middle">blocks 14–20</text>
+<text x="395.0" y="140" font-size="12" font-weight="400" fill="#9c9c9c" text-anchor="middle">sm_60</text>
+<text x="395.0" y="174" font-size="12" font-weight="400" fill="#9c9c9c" text-anchor="middle">stage 2</text>
+<line x1="464" y1="124" x2="480" y2="124" stroke="#9c9c9c" stroke-width="2" marker-end="url(#arr)"/>
+<rect x="482" y="64" width="134" height="120" rx="8" fill="#232629" stroke="#e76624" stroke-width="2"/>
+<text x="549.0" y="90" font-size="14" font-weight="600" fill="#efefef" text-anchor="middle">P100 16 GB</text>
+<text x="549.0" y="118" font-size="13" font-weight="400" fill="#efefef" text-anchor="middle">blocks 21–27</text>
+<text x="549.0" y="140" font-size="12" font-weight="400" fill="#9c9c9c" text-anchor="middle">sm_60</text>
+<text x="549.0" y="174" font-size="12" font-weight="400" fill="#9c9c9c" text-anchor="middle">stage 3</text>
+<line x1="618" y1="124" x2="634" y2="124" stroke="#9c9c9c" stroke-width="2" marker-end="url(#arr)"/>
+<rect x="636" y="64" width="134" height="120" rx="8" fill="#232629" stroke="#338ced" stroke-width="2"/>
+<text x="703.0" y="90" font-size="14" font-weight="600" fill="#efefef" text-anchor="middle">V100 16 GB</text>
+<text x="703.0" y="118" font-size="13" font-weight="400" fill="#efefef" text-anchor="middle">blocks 28–37</text>
+<text x="703.0" y="140" font-size="12" font-weight="400" fill="#9c9c9c" text-anchor="middle">sm_70</text>
+<text x="703.0" y="174" font-size="12" font-weight="400" fill="#9c9c9c" text-anchor="middle">stage 4</text>
+<line x1="772" y1="124" x2="788" y2="124" stroke="#9c9c9c" stroke-width="2" marker-end="url(#arr)"/>
+<rect x="790" y="64" width="134" height="120" rx="8" fill="#232629" stroke="#338ced" stroke-width="2"/>
+<text x="857.0" y="90" font-size="14" font-weight="600" fill="#efefef" text-anchor="middle">V100 16 GB</text>
+<text x="857.0" y="118" font-size="13" font-weight="400" fill="#efefef" text-anchor="middle">blocks 38–47</text>
+<text x="857.0" y="140" font-size="12" font-weight="400" fill="#9c9c9c" text-anchor="middle">+ output head</text>
+<text x="857.0" y="156" font-size="12" font-weight="400" fill="#9c9c9c" text-anchor="middle">+ MTP drafter</text>
+<text x="857.0" y="174" font-size="12" font-weight="400" fill="#9c9c9c" text-anchor="middle">stage 5</text>
+<text x="20" y="216" font-size="13" font-weight="600" fill="#9c9c9c" text-anchor="start">Mistral 5 Nano — 1M context: 40 blocks, split 6,12,18,25,33 · 14,848 of 14,848 experts on the cards</text>
+<rect x="20" y="226" width="134" height="120" rx="8" fill="#232629" stroke="#e76624" stroke-width="2"/>
+<text x="87.0" y="252" font-size="14" font-weight="600" fill="#efefef" text-anchor="middle">P100 12 GB</text>
+<text x="87.0" y="280" font-size="13" font-weight="400" fill="#efefef" text-anchor="middle">blocks 0–5</text>
+<text x="87.0" y="302" font-size="12" font-weight="400" fill="#9c9c9c" text-anchor="middle">sm_60</text>
+<text x="87.0" y="336" font-size="12" font-weight="400" fill="#9c9c9c" text-anchor="middle">stage 0</text>
+<line x1="156" y1="286" x2="172" y2="286" stroke="#9c9c9c" stroke-width="2" marker-end="url(#arr)"/>
+<rect x="174" y="226" width="134" height="120" rx="8" fill="#232629" stroke="#e76624" stroke-width="2"/>
+<text x="241.0" y="252" font-size="14" font-weight="600" fill="#efefef" text-anchor="middle">P100 16 GB</text>
+<text x="241.0" y="280" font-size="13" font-weight="400" fill="#efefef" text-anchor="middle">blocks 6–11</text>
+<text x="241.0" y="302" font-size="12" font-weight="400" fill="#9c9c9c" text-anchor="middle">sm_60</text>
+<text x="241.0" y="336" font-size="12" font-weight="400" fill="#9c9c9c" text-anchor="middle">stage 1</text>
+<line x1="310" y1="286" x2="326" y2="286" stroke="#9c9c9c" stroke-width="2" marker-end="url(#arr)"/>
+<rect x="328" y="226" width="134" height="120" rx="8" fill="#232629" stroke="#e76624" stroke-width="2"/>
+<text x="395.0" y="252" font-size="14" font-weight="600" fill="#efefef" text-anchor="middle">P100 16 GB</text>
+<text x="395.0" y="280" font-size="13" font-weight="400" fill="#efefef" text-anchor="middle">blocks 12–17</text>
+<text x="395.0" y="302" font-size="12" font-weight="400" fill="#9c9c9c" text-anchor="middle">sm_60</text>
+<text x="395.0" y="336" font-size="12" font-weight="400" fill="#9c9c9c" text-anchor="middle">stage 2</text>
+<line x1="464" y1="286" x2="480" y2="286" stroke="#9c9c9c" stroke-width="2" marker-end="url(#arr)"/>
+<rect x="482" y="226" width="134" height="120" rx="8" fill="#232629" stroke="#e76624" stroke-width="2"/>
+<text x="549.0" y="252" font-size="14" font-weight="600" fill="#efefef" text-anchor="middle">P100 16 GB</text>
+<text x="549.0" y="280" font-size="13" font-weight="400" fill="#efefef" text-anchor="middle">blocks 18–24</text>
+<text x="549.0" y="302" font-size="12" font-weight="400" fill="#9c9c9c" text-anchor="middle">sm_60</text>
+<text x="549.0" y="336" font-size="12" font-weight="400" fill="#9c9c9c" text-anchor="middle">stage 3</text>
+<line x1="618" y1="286" x2="634" y2="286" stroke="#9c9c9c" stroke-width="2" marker-end="url(#arr)"/>
+<rect x="636" y="226" width="134" height="120" rx="8" fill="#232629" stroke="#338ced" stroke-width="2"/>
+<text x="703.0" y="252" font-size="14" font-weight="600" fill="#efefef" text-anchor="middle">V100 16 GB</text>
+<text x="703.0" y="280" font-size="13" font-weight="400" fill="#efefef" text-anchor="middle">blocks 25–32</text>
+<text x="703.0" y="302" font-size="12" font-weight="400" fill="#9c9c9c" text-anchor="middle">sm_70</text>
+<text x="703.0" y="336" font-size="12" font-weight="400" fill="#9c9c9c" text-anchor="middle">stage 4</text>
+<line x1="772" y1="286" x2="788" y2="286" stroke="#9c9c9c" stroke-width="2" marker-end="url(#arr)"/>
+<rect x="790" y="226" width="134" height="120" rx="8" fill="#232629" stroke="#338ced" stroke-width="2"/>
+<text x="857.0" y="252" font-size="14" font-weight="600" fill="#efefef" text-anchor="middle">V100 16 GB</text>
+<text x="857.0" y="280" font-size="13" font-weight="400" fill="#efefef" text-anchor="middle">blocks 33–39</text>
+<text x="857.0" y="302" font-size="12" font-weight="400" fill="#9c9c9c" text-anchor="middle">+ output head</text>
+<text x="857.0" y="318" font-size="12" font-weight="400" fill="#9c9c9c" text-anchor="middle">+ MTP drafter</text>
+<text x="857.0" y="336" font-size="12" font-weight="400" fill="#9c9c9c" text-anchor="middle">stage 5</text>
+<text x="470" y="378" font-size="13" font-weight="400" fill="#9c9c9c" text-anchor="middle">Between stages: pinned host bridge (GPU peer-to-peer copies zeros on this host)</text>
+<text x="470" y="400" font-size="13" font-weight="400" fill="#9c9c9c" text-anchor="middle">Prefill: stage i−1 reads chunk k+1 while stage i reads chunk k</text>
+<text x="20" y="26" font-size="13" font-weight="600" fill="#9c9c9c" text-anchor="start">Figure 2 — six-card layouts: Flash-Next (live) and Mistral 5 Nano (1M context)</text>
 </svg>
