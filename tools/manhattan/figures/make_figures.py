@@ -3,9 +3,9 @@
 
     python3 tools/manhattan/figures/make_figures.py
 
-Plain SVG (no dependencies) so GitHub shows them in README.md through <picture> (light / dark). Figures 1–4 use
-DATA / CARDS (v0.2.0, docs/manhattan/RELEASES.md); figures 5–8 use FLASHNEXT (v0.3.0). Update them when a release
-changes the numbers, then re-run.
+Plain SVG (no dependencies) so GitHub shows them in README.md through <picture> (light / dark). Figures 1–3 and 9–10
+show v0.5.0 (docs/manhattan/RELEASES.md "v0.5.0"; LAYOUTS, V050, WRITING); figure 4 uses DATA (v0.2.0); figures 5–8 use
+FLASHNEXT (v0.3.0). Update them when a release changes the numbers, then re-run.
 Chart colors: the validated categorical pair (blue / orange), checked with the dataviz validator for both surfaces;
 figure 8 adds the third Okabe-Ito-safe hue (teal) and labels every bar, so color is never the only cue.
 """
@@ -29,13 +29,12 @@ DATA = {  # v0.2.0, HTTP front end, temperature 1.0 / top_p 0.95, 256 output tok
     "tgs": {"fork": [107.3, 83.2, 83.5], "prev": [72.6, 59.5, 64.8]},
     "pp": {"fork": [474, 2114, 2315], "prev": [365, 1245, 1605]},
 }
-CARDS = [  # (card, blocks, expert GiB, note)
-    ("P100 12 GB", "blocks 0–4", "3.2", "sm_60 · FP32"),
-    ("P100 16 GB", "blocks 5–10", "8.0", "sm_60 · FP32"),
-    ("P100 16 GB", "blocks 11–16", "6.4", "sm_60 · FP32"),
-    ("P100 16 GB", "blocks 17–22", "8.0", "sm_60 · FP32"),
-    ("V100 16 GB", "blocks 23–31", "11.2", "sm_70 · FP16 TC"),
-    ("V100 16 GB", "blocks 32–39", "9.6", "+ head + MTP"),
+CARDS = ["P100 12 GB", "P100 16 GB", "P100 16 GB", "P100 16 GB", "V100 16 GB", "V100 16 GB"]
+LAYOUTS = [  # v0.5.0 live (Flash-Next, 48 blocks) and Mistral 5 Nano at 1M context (40 blocks); same card order
+    ("Qwen3.8-Flash-Next — live: 48 blocks, split 7,14,21,28,38 · 24,568 of 24,576 experts on the cards",
+     ["blocks 0–6", "blocks 7–13", "blocks 14–20", "blocks 21–27", "blocks 28–37", "blocks 38–47"]),
+    ("Mistral 5 Nano — 1M context: 40 blocks, split 6,12,18,25,33 · 14,848 of 14,848 experts on the cards",
+     ["blocks 0–5", "blocks 6–11", "blocks 12–17", "blocks 18–24", "blocks 25–32", "blocks 33–39"]),
 ]
 
 
@@ -80,53 +79,72 @@ class Svg:
 
 def fig_system(theme: str):
     t = THEMES[theme]
-    s = Svg(940, 300, t, "Request path: clients, serve front end, strata-nemochonk engine, six GPUs, host-RAM parking")
-    boxes = [(20, "Clients", ["OpenAI / Anthropic", "compatible API"]),
-             (250, "serve front end", ["terminal/serve (Python)", "chat template · thinking", "restore (E-012)"]),
-             (480, "strata-nemochonk", ["nc engine (C++/CUDA)", "--serve line protocol", "E-001 … E-015"]),
-             (710, "6 GPUs", ["4 × P100 + 2 × V100", "pipelined stages", "(figure 2)"])]
-    for x, title, lines in boxes:
-        s.rect(x, 40, 210, 120)
-        s.text(x + 105, 72, title, 15, 600)
+    s = Svg(940, 344, t, "Request path: clients, serve front end, two engines (strata for Qwen3.8-Flash-Next, live; strata-nemochonk for Mistral 5 Nano), one runs at a time, six GPUs, host-RAM parking")
+    boxes = [(20, 160, "Clients", ["OpenAI / Anthropic", "compatible API"]),
+             (205, 240, "serve front end", ["terminal/serve (Python)", "chat template · thinking",
+                                            "thinking restore (E-031)", "fair waiting line"])]
+    for x, w, title, lines in boxes:
+        s.rect(x, 40, w, 150)
+        s.text(x + w / 2, 70, title, 15, 600)
         for i, ln in enumerate(lines):
-            s.text(x + 105, 98 + 20 * i, ln, 13, 400, t["ink2"])
-    for x in (230, 460, 690):
-        s.line(x, 100, x + 20, 100, arrow=True, sw=2)
-    s.rect(480, 210, 440, 70, dash=True)
-    s.text(700, 240, "Host RAM: conversation parking (E-001)", 14, 600)
-    s.text(700, 262, "100 GiB · 20 chats · from 1,024 tokens · restore in 14–81 ms", 13, 400, t["ink2"])
-    s.line(585, 162, 585, 208, both=True, arrow=True)
+            s.text(x + w / 2, 96 + 22 * i, ln, 13, 400, t["ink2"])
+    s.rect(470, 30, 245, 178, dash=True)
+    s.text(592, 47, "Engines — one runs at a time", 12, 600, t["ink2"])
+    s.rect(482, 56, 221, 54)
+    s.text(592, 77, "strata (live)", 14, 600)
+    s.text(592, 97, "main engine · Qwen3.8-Flash-Next", 12, 400, t["ink2"])
+    s.rect(482, 114, 221, 54)
+    s.text(592, 135, "strata-nemochonk", 14, 600)
+    s.text(592, 155, "nc engine · Mistral 5 Nano", 12, 400, t["ink2"])
+    s.text(592, 194, "rig/dm-model switches", 12, 400, t["ink2"])
+    s.rect(735, 40, 185, 150)
+    s.text(827, 70, "6 GPUs", 15, 600)
+    for i, ln in enumerate(["4 × P100 + 2 × V100", "pipelined stages", "(figure 2)"]):
+        s.text(827, 96 + 22 * i, ln, 13, 400, t["ink2"])
+    for x in (182, 447, 717):
+        s.line(x, 115, x + 21, 115, arrow=True, sw=2)
+    s.rect(470, 240, 450, 84, dash=True)
+    s.text(695, 266, "Host RAM: conversation parking", 14, 600)
+    s.text(695, 290, "100 GiB · 20 chats · from 1,024 tokens", 13, 400, t["ink2"])
+    s.text(695, 310, "first token after return 0.56 s (Flash-Next, measured 2027-01-02)", 12, 400, t["ink2"])
+    s.line(592, 210, 592, 238, both=True, arrow=True)
     s.text(20, 24, "Figure 1 — request path", 13, 600, t["ink2"], "start")
     s.save("fig1-system", theme)
 
 
 def fig_gpus(theme: str):
     t = THEMES[theme]
-    s = Svg(940, 270, t, "Six-card layout: 40 blocks over 4 P100 and 2 V100, pinned host bridge between stages")
+    s = Svg(940, 420, t, "Six-card layouts: Flash-Next (48 blocks, split 7,14,21,28,38) and Mistral 5 Nano at 1M context (40 blocks, split 6,12,18,25,33) over 4 P100 and 2 V100; the last card carries the output head and the MTP drafter; pinned host bridge between stages")
     w, gap, x0 = 134, 20, 20
-    for i, (card, blocks, exp, note) in enumerate(CARDS):
-        x = x0 + i * (w + gap)
-        col = t["s1"] if card.startswith("V100") else t["s2"]   # blue = V100, orange = P100
-        s.rect(x, 50, w, 150, stroke=col, sw=2)
-        s.text(x + w / 2, 78, card, 14, 600)
-        s.text(x + w / 2, 104, blocks, 13)
-        s.text(x + w / 2, 128, f"experts {exp} GiB", 13, 400, t["ink2"])
-        s.text(x + w / 2, 152, note, 13, 400, t["ink2"])
-        s.text(x + w / 2, 186, f"stage {i}", 12, 400, t["ink2"])
-        if i < len(CARDS) - 1:
-            s.line(x + w + 2, 125, x + w + gap - 2, 125, arrow=True, sw=2)
-    s.text(470, 232, "Between stages: pinned host bridge (GPU peer-to-peer copies zeros on this host, E-003)", 13, 400, t["ink2"])
-    s.text(470, 254, "Prefill: stage i−1 reads chunk k+1 while stage i reads chunk k (E-004, E-006) · all 14,848 experts in VRAM", 13, 400, t["ink2"])
-    s.text(20, 26, "Figure 2 — six-card layout (split 5,11,17,23,32)", 13, 600, t["ink2"], "start")
+    for p, (header, blocks) in enumerate(LAYOUTS):
+        y = 64 + p * 162
+        s.text(20, y - 10, header, 13, 600, t["ink2"], "start")
+        for i, (card, blk) in enumerate(zip(CARDS, blocks)):
+            x = x0 + i * (w + gap)
+            col = t["s1"] if card.startswith("V100") else t["s2"]   # blue = V100, orange = P100
+            s.rect(x, y, w, 120, stroke=col, sw=2)
+            s.text(x + w / 2, y + 26, card, 14, 600)
+            s.text(x + w / 2, y + 54, blk, 13)
+            if i == len(CARDS) - 1:
+                s.text(x + w / 2, y + 76, "+ output head", 12, 400, t["ink2"])
+                s.text(x + w / 2, y + 92, "+ MTP drafter", 12, 400, t["ink2"])
+            else:
+                s.text(x + w / 2, y + 76, "sm_60" if card.startswith("P100") else "sm_70", 12, 400, t["ink2"])
+            s.text(x + w / 2, y + 110, f"stage {i}", 12, 400, t["ink2"])
+            if i < len(CARDS) - 1:
+                s.line(x + w + 2, y + 60, x + w + gap - 2, y + 60, arrow=True, sw=2)
+    s.text(470, 378, "Between stages: pinned host bridge (GPU peer-to-peer copies zeros on this host)", 13, 400, t["ink2"])
+    s.text(470, 400, "Prefill: stage i−1 reads chunk k+1 while stage i reads chunk k", 13, 400, t["ink2"])
+    s.text(20, 26, "Figure 2 — six-card layouts: Flash-Next (live) and Mistral 5 Nano (1M context)", 13, 600, t["ink2"], "start")
     s.save("fig2-gpus", theme)
 
 
 def fig_gitflow(theme: str):
     t = THEMES[theme]
-    s = Svg(940, 400, t, "git-flow in this fork: master, hotfix, release, develop, feature and upstream-main lanes")
-    lanes = [("master", t["s1"], "releases, tagged vX.Y.Z"), ("hotfix/vX.Y.Z", t["s5"], "from master, back to both"),
+    s = Svg(940, 400, t, "git-flow in this fork, v0.5.0 example: upstream v0.2.49 enters feature/upstream-v0.2.49, PR to develop, release/v0.5.0 to master tag manhattan-v0.5.0, back-merge to develop; hotfix lane dashed (when needed)")
+    lanes = [("master", t["s1"], "tagged manhattan-vX.Y.Z"), ("hotfix/vX.Y.Z", t["s5"], "from master, back to both"),
              ("release/vX.Y.Z", t["s4"], "version + tracker only"), ("develop", t["s2"], "integration, next release"),
-             ("feature/<name>", t["s3"], "one change, one PR"), ("upstream-main", t["s6"], "mirror of Niko1221/Strata")]
+             ("feature/<name>", t["s3"], "one change or sync, one PR"), ("upstream-main", t["s6"], "mirror of Niko1221/Strata")]
     ys = {name: 60 + 55 * i for i, (name, _, _) in enumerate(lanes)}
     for name, col, note in lanes:
         y = ys[name]
@@ -135,27 +153,26 @@ def fig_gitflow(theme: str):
         s.text(20, y + 15, note, 12, 400, t["ink2"], "start")
     C = {n: c for n, c, _ in lanes}
     M, H, R, D, F, U = (ys[n] for n, _, _ in lanes)
-    s.dot(230, U, C["upstream-main"]); s.text(230, U + 26, "v0.2.41", 12, 400, t["ink2"])
-    s.path(f"M230,{U} C260,{U} 260,{D} 290,{D}", C["upstream-main"])
-    s.dot(290, D, C["develop"]); s.text(290, D - 14, "12 patch commits", 12, 400, t["ink2"])
-    s.path(f"M290,{D} C330,{D} 330,{F} 370,{F}", C["feature/<name>"])
-    s.path(f"M370,{F} L430,{F}", C["feature/<name>"])
-    s.dot(370, F, C["feature/<name>"]); s.dot(430, F, C["feature/<name>"])
+    s.dot(230, U, C["upstream-main"]); s.text(230, U + 26, "v0.2.49", 12, 400, t["ink2"])
+    s.path(f"M230,{U} C260,{U} 260,{F} 290,{F}", C["upstream-main"])
+    s.dot(290, F, C["feature/<name>"]); s.text(290, F - 14, "feature/upstream-v0.2.49", 12, 400, t["ink2"])
+    s.path(f"M290,{F} L430,{F}", C["feature/<name>"])
+    s.dot(430, F, C["feature/<name>"])
     s.path(f"M430,{F} C470,{F} 470,{D} 510,{D}", C["feature/<name>"])
-    s.dot(510, D, C["develop"]); s.text(510, D - 14, "PR merged", 12, 400, t["ink2"])
+    s.dot(510, D, C["develop"]); s.text(500, D - 12, "PR merged", 12, 400, t["ink2"], "end")
     s.path(f"M510,{D} C550,{D} 550,{R} 590,{R}", C["release/vX.Y.Z"])
-    s.dot(590, R, C["release/vX.Y.Z"]); s.text(590, R - 14, "release/v0.0.1", 12, 400, t["ink2"])
+    s.dot(590, R, C["release/vX.Y.Z"]); s.text(574, R - 12, "release/v0.5.0", 12, 400, t["ink2"], "end")
     s.path(f"M590,{R} C630,{R} 630,{M} 670,{M}", C["release/vX.Y.Z"])
-    s.dot(670, M, C["master"], 9); s.text(670, M - 16, "tag v0.0.1", 13, 600)
+    s.dot(670, M, C["master"], 9); s.text(670, M - 16, "manhattan-v0.5.0", 13, 600)
     s.path(f"M590,{R} C640,{R} 660,{D} 700,{D}", C["release/vX.Y.Z"])
     s.dot(700, D, C["develop"]); s.text(700, D + 24, "back-merge", 12, 400, t["ink2"])
     s.path(f"M670,{M} C720,{M} 720,{H} 770,{H}", C["hotfix/vX.Y.Z"], dash=True)
-    s.dot(770, H, C["hotfix/vX.Y.Z"]); s.text(770, H - 14, "hotfix (when needed)", 12, 400, t["ink2"])
+    s.dot(770, H, C["hotfix/vX.Y.Z"]); s.text(700, H + 24, "hotfix (when needed)", 12, 400, t["ink2"])
     s.path(f"M770,{H} C820,{H} 820,{M} 870,{M}", C["hotfix/vX.Y.Z"], dash=True)
     s.path(f"M770,{H} C830,{H} 840,{D} 890,{D}", C["hotfix/vX.Y.Z"], dash=True)
-    s.dot(870, M, C["master"], 9); s.text(870, M - 16, "v0.0.2", 13, 600)
+    s.dot(870, M, C["master"], 9); s.text(870, M - 16, "next tag", 13, 600)
     s.dot(890, D, C["develop"])
-    s.text(20, 26, "Figure 3 — branching model (time runs left to right; dashed = future)", 13, 600, t["ink2"], "start")
+    s.text(20, 26, "Figure 3 — branching model, v0.5.0 example (time runs left to right; dashed = future)", 13, 600, t["ink2"], "start")
     s.save("fig3-gitflow", theme)
 
 
@@ -321,8 +338,91 @@ def fig_p100_kernel(theme: str):
     s.save("fig8-p100-expert-kernel", theme)
 
 
+V050 = {  # v0.5.0 (build-027) vs build-026 (v0.4.0 code + E-032, E-033), same prompts and seeds, 256 out, one pass
+    "groups": [["short", "no thinking"], ["short", "thinking"], ["28k"], ["98k"], ["all 17"]],
+    "pp": {"before": [400, 426, 2056, 2494, 1727], "after": [399, 430, 2081, 2583, 1771]},
+    "wr": {"before": [77.1, 76.2, 72.8, 74.4, 78.6], "after": [78.5, 75.7, 84.2, 70.2, 79.3]},
+}
+WRITING = {  # first tagged in v0.5.0: E-033 (2026-12-29) and E-032 (2026-12-28)
+    "no_thinking": {"before": [66.54, 66.69, 66.91], "after": 86.99},
+    "short": {"before": [84.05], "after": 86.90},
+}
+
+
+def fig_v050_check(theme: str):
+    t = THEMES[theme]
+    s = Svg(940, 420, t, "v0.5.0 against the build before it, same prompts: prompt read speed 400, 426, 2,056, 2,494, 1,727 before and 399, 430, 2,081, 2,583, 1,771 after; writing speed 77.1, 76.2, 72.8, 74.4, 78.6 before and 78.5, 75.7, 84.2, 70.2, 79.3 after (tokens per second); same speed within noise, no gain claimed")
+    s.text(20, 26, "Figure 9 — v0.5.0 against the build before it, same prompts (tokens/s, higher is better)",
+           13, 600, t["ink2"], "start")
+    _legend(s, 56, [(t["s2"], "Before — build-026"), (t["s1"], "After — v0.5.0 (build-027)")])
+    g = [int(round((a / b - 1) * 100)) for b, a in zip(V050["pp"]["before"], V050["pp"]["after"])]
+    wg = [int(round((a / b - 1) * 100)) for b, a in zip(V050["wr"]["before"], V050["wr"]["after"])]
+    assert g == [0, 1, 1, 4, 3], g
+    assert wg == [2, -1, 16, -6, 1], wg
+    panels = [("Prompt read speed (tokens/s, higher is better)", V050["pp"], 3000, [0, 1000, 2000, 3000], "{:,.0f}", "{:,.0f}"),
+              ("Writing speed (tokens/s, higher is better)", V050["wr"], 100, [0, 25, 50, 75, 100], "{:g}", "{:.1f}")]
+    for p, (title, vals, vmax, ticks, tick_fmt, val_fmt) in enumerate(panels):
+        x0, y0, pw, ph = 50 + p * 460, 104, 400, 210
+        s.text(x0, y0 - 14, title, 13, 600, anchor="start")
+        base = _axis(s, t, x0, y0, pw, ph, vmax, ticks, tick_fmt)
+        gw = pw / len(V050["groups"])
+        for k, (lab, bval, aval) in enumerate(zip(V050["groups"], vals["before"], vals["after"])):
+            cx = x0 + gw * (k + 0.5)
+            for i, (v, col) in enumerate(((bval, t["s2"]), (aval, t["s1"]))):
+                bx = cx - 35 + i * 38
+                bh = ph * v / vmax
+                s.parts.append(f'<rect x="{bx:.1f}" y="{base - bh:.1f}" width="32" height="{bh:.1f}" rx="2" fill="{col}"/>')
+                s.text(bx + 16, base - bh - 6, val_fmt.format(v), 12, 600)
+            for j, ln in enumerate(lab):
+                s.text(cx, base + 20 + 16 * j, ln, 12, 400, t["ink2"])
+    _caption(s, t, 376, [
+        "Same prompts and seeds, 256 tokens out, one pass each; before = build-026 (v0.4.0 code + E-032, E-033), after = v0.5.0 (build-027).",
+        "Same speed within noise — no gain is claimed; the cards were 8–17 °C cooler in the second run."])
+    s.save("fig9-v050-check", theme)
+
+
+def fig_writing_steps(theme: str):
+    t = THEMES[theme]
+    nt, sh = WRITING["no_thinking"], WRITING["short"]
+    nt_before = sum(nt["before"]) / len(nt["before"])
+    e033 = int(round((nt["after"] / nt_before - 1) * 100))
+    e032 = round((sh["after"] / sh["before"][0] - 1) * 100, 1)
+    assert e033 == 30, e033
+    assert e032 == 3.4, e032
+    s = Svg(940, 432, t, "Writing speed steps now tagged in v0.5.0: requests without thinking 66.7 to 87.0 tokens per second (+30 %, E-033); short prompts 84.05 to 86.90 tokens per second (+3.4 %, E-032)")
+    s.text(20, 26, "Figure 10 — writing speed steps now tagged in v0.5.0 (tokens/s, higher is better)",
+           13, 600, t["ink2"], "start")
+    _legend(s, 56, [(t["s2"], "Before"), (t["s1"], "After — tagged in v0.5.0")])
+    panels = [("Requests without thinking — E-033 (I-052)", nt_before, nt["after"], f"{nt_before:.1f}", f"{nt['after']:.1f}",
+               f"+{e033} % (E-033)",
+               [f"before = mean of {nt['before'][0]:.2f} / {nt['before'][1]:.2f} / {nt['before'][2]:.2f}",
+                f"after = {nt['after']:.2f} tok/s"]),
+              ("Short prompts — E-032 (I-048)", sh["before"][0], sh["after"], f"{sh['before'][0]:.2f}", f"{sh['after']:.2f}",
+               f"+{e032} % (E-032)",
+               ["before = control, n = 12; after, n = 6", "draft acceptance 0.834 → 0.894"])]
+    for p, (title, b, a, bl, al, gain, notes) in enumerate(panels):
+        x0, y0, pw, ph = 64 + p * 430, 104, 380, 190
+        s.text(x0, y0 - 14, title, 13, 600, anchor="start")
+        base = _axis(s, t, x0, y0, pw, ph, 100, [0, 25, 50, 75, 100], "{:g}")
+        cx = x0 + pw / 2
+        for i, (v, lab, col) in enumerate(((b, bl, t["s2"]), (a, al, t["s1"]))):
+            bx = cx - 86 + i * 92
+            bh = ph * v / 100
+            s.parts.append(f'<rect x="{bx:.1f}" y="{base - bh:.1f}" width="80" height="{bh:.1f}" rx="2" fill="{col}"/>')
+            s.text(bx + 40, base - bh - 6, lab, 12, 600)
+            s.text(bx + 40, base + 18, "before" if i == 0 else "after", 12, 400, t["ink2"])
+        s.text(cx, base + 44, gain, 14, 600)
+        for j, ln in enumerate(notes):
+            s.text(cx, base + 64 + 16 * j, ln, 12, 400, t["ink2"])
+    _caption(s, t, 392, [
+        "E-033 and E-032 were measured on 2026-12-29 and 2026-12-28, on different prompt sets.",
+        "Do not compare the two panels."])
+    s.save("fig10-writing-steps", theme)
+
+
 if __name__ == "__main__":
     for th in THEMES:
         fig_system(th); fig_gpus(th); fig_gitflow(th); fig_speed(th)
         fig_flashnext_prompt(th); fig_flashnext_ttft(th); fig_flashnext_steps(th); fig_p100_kernel(th)
+        fig_v050_check(th); fig_writing_steps(th)
     print(f"wrote {len(list(OUT.glob('*.svg')))} SVG files to {OUT}")

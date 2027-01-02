@@ -11,11 +11,12 @@ format. The upstream base is recorded in every row.
 
 | Version | Date | Upstream base | Model(s) | Headline | Enhancements | Rig build / profile | Status |
 |---|---|---|---|---|---|---|---|
+| [v0.5.1](#v051) | 2027-01-02 | Strata v0.2.49 (`3a78c82f`) | as v0.5.0 | Documents and figures for v0.5.0; no engine change | — | none (the rig runs v0.5.0) | released |
 | [v0.5.0](#v050) | 2027-01-02 | Strata v0.2.49 (`3a78c82f`) | Qwen3.8-Flash-Next UD-IQ4_XS + NemoChonk-Nano-95B-A7B | Upstream Strata v0.2.45 to v0.2.49 merged; learned draft stop rule and penalties inside the pipeline get their first tag | E-031 … E-033 | build-027 / profile-032 (Flash-Next) | **live** (since 2027-01-02) |
-| [v0.4.0](#v040) | 2026-12-28 | Strata v0.2.44 (`464a7bde`) | Qwen3.8-Flash-Next UD-IQ4_XS + NemoChonk-Nano-95B-A7B | Upstream Strata v0.2.42 to v0.2.44 merged, all our changes kept; repeatable upstream sync tool and log | E-029, E-030 | build-024 / profile-026 (Flash-Next), profile-027 (NemoChonk) | released |
+| [v0.4.0](#v040) | 2026-12-28 | Strata v0.2.44 (`464a7bde`) | Qwen3.8-Flash-Next UD-IQ4_XS + NemoChonk-Nano-95B-A7B | Upstream Strata v0.2.42 to v0.2.44 merged, all our changes kept; repeatable upstream sync tool and log | E-029, E-030 | build-024 / profile-026 (Flash-Next), profile-027 (NemoChonk) | superseded (live 2026-12-28; its code + E-032 + E-033, build-026 / profile-030, is the rollback) |
 | [v0.3.1](#v031) | 2026-12-28 | Strata v0.2.41 (`b931c306`) | as v0.3.0 | Documents, README speed figures, all-core builds; no engine change | — | none (the rig runs v0.3.0) | released |
-| [v0.3.0](#v030) | 2026-12-28 | Strata v0.2.41 (`b931c306`) | Qwen3.8-Flash-Next UD-IQ4_XS (main engine) + NemoChonk-Nano-95B-A7B (unchanged) | Flash-Next prompts on P100: FP16 / FP32 expert tiles; Q5_0 and Q6_K decode kernels; one build with both engines | E-024 … E-028 | build-023 / profile-025 | rollback (live 2026-12-28 from 00:57 JST) |
-| [v0.2.4](#v024) | 2026-12-25 | Strata v0.2.41 (`b931c306`) | NemoChonk-Nano-95B-A7B (Mistral 5 Nano) | Copy (lookup) drafts behind a measured cost gate, on by default with MTP | E-023 | build-022 / profile-024 | rollback (since 2026-12-28) |
+| [v0.3.0](#v030) | 2026-12-28 | Strata v0.2.41 (`b931c306`) | Qwen3.8-Flash-Next UD-IQ4_XS (main engine) + NemoChonk-Nano-95B-A7B (unchanged) | Flash-Next prompts on P100: FP16 / FP32 expert tiles; Q5_0 and Q6_K decode kernels; one build with both engines | E-024 … E-028 | build-023 / profile-025 | superseded (live 2026-12-28 from 00:57 JST) |
+| [v0.2.4](#v024) | 2026-12-25 | Strata v0.2.41 (`b931c306`) | NemoChonk-Nano-95B-A7B (Mistral 5 Nano) | Copy (lookup) drafts behind a measured cost gate, on by default with MTP | E-023 | build-022 / profile-024 | superseded |
 | [v0.2.3](#v023) | 2026-12-25 | Strata v0.2.41 (`b931c306`) | NemoChonk-Nano-95B-A7B (Mistral 5 Nano) | Hotfix: image chats use whole-segment pipelined prefill; 1M context | E-022 | build-021 / profile-023 | superseded by v0.2.4 |
 | [v0.2.1](#v021) | 2026-12-25 | Strata v0.2.41 (`b931c306`) | NemoChonk-Nano-95B-A7B (Mistral 5 Nano) | Hotfix: fast image encoding (GPU patch embed / merger / encoder blocks, parallel per-card encode, image cache) | E-021 | build-019 / profile-021 | superseded by v0.2.3 |
 | [v0.2.0](#v020) | 2026-12-25 | Strata v0.2.41 (`b931c306`) | NemoChonk-Nano-95B-A7B (Mistral 5 Nano) | Faster decode (W2 column layout, Q8_0 down projections) and long prompts (sampled top-k, sparse MQA, re-fitted pipe) | E-016 … E-020 | build-018 / profile-020 | superseded (second rollback) |
@@ -23,6 +24,14 @@ format. The upstream base is recorded in every row.
 | [v0.0.1](#v001) | 2026-12-24 | Strata v0.2.41 (`b931c306`) | NemoChonk-Nano-95B-A7B (Mistral 5 Nano) | First release: 6-card P100 + V100 support for the nc engine | E-001 … E-012 | build-016 / profile-019 | superseded |
 
 ---
+
+## v0.5.1
+
+*2027-01-02 · tag `manhattan-v0.5.1` · release from `develop` (`release/v0.5.1`) · upstream base Strata v0.2.49 (`3a78c82f`).*
+
+No file under `engine/` or `terminal/` differs from v0.5.0, so the rig keeps running build-027. README and guides now describe v0.5.0. Figures 1 to 3
+are redrawn (two engines, both card splits, the real v0.5.0 branches); figure 9 (v0.5.0 against the build before) and figure 10 (writing-speed
+steps) are new. The measurements and ship notes of v0.5.0 are added below.
 
 ## v0.5.0
 
@@ -40,6 +49,29 @@ commits merged; four files conflicted. What upstream brings and how each conflic
 Also in the code, off by default, measured without a gain: I-051 (`STRATA_SPEC_COUPLED_PIPE=1`), I-053 (`STRATA_PIPELINE_DEPTH=3`).
 
 **Changed defaults from upstream:** `think_eos_ban` (Flash-Next) and `tool_markup_retry` (NemoChonk) are on unless the config turns them off.
+
+### Shipped (2027-01-02)
+
+Live since 15:41 JST as build-027 / profile-032: the settings of the build before, plus `"think_eos_ban": false` to keep the old behaviour. About 6.5
+minutes offline. Gates: 801 front-end tests without a failure (17 skipped); `native_i8_parity` and `nc_unit_test` pass on a P100 and a V100; text,
+picture and tool-call requests answered correctly; 24,568 of 24,576 experts on the cards.
+
+### Measured (live server, the build before → v0.5.0, same prompts and seeds, 256 out, one pass each)
+
+| Requests | Prompt read, tok/s | First token, s | Writing, tok/s | Draft acceptance |
+|---|---|---|---|---|
+| about 680 tokens, no thinking (4) | 400 → 399 | 1.72 → 1.73 | 77.1 → 78.5 | 0.777 → 0.785 |
+| about 680 tokens, thinking (4) | 426 → 430 | 1.61 → 1.60 | 76.2 → 75.7 | 0.830 → 0.824 |
+| 27,997 tokens (2) | 2,056 → 2,081 | 13.67 → 13.51 | 72.8 → 84.2 | 0.787 → 0.898 |
+| 97,885 tokens (1) | 2,494 → 2,583 | 39.37 → 38.02 | 74.4 → 70.2 | 0.821 → 0.809 |
+| temperature 0 (6) | 356 → 369 | 1.91 → 1.85 | 84.8 → 82.9 | 0.845 → 0.838 |
+| all 17 pooled | 1,727 → 1,771 | 4.92 → 4.80 | 78.6 → 79.3 | 0.815 → 0.826 |
+
+The build before is v0.4.0 code + E-032 + E-033 (build-026). No gain is claimed: writing follows draft luck, and the P100s were 8 to 17 °C cooler in the
+second run. A parked chat answers again after 0.557 s (0.567 s before).
+
+At temperature 0 neither build repeats its own text, so equal text cannot be proven. In one of three prompts both v0.5.0 runs left both older runs at
+the same character. That may be chance or a last-digit difference; it was not investigated.
 
 **Limits:** upstream claims no speed-up for these two models. NemoChonk was not run with this release: one math step (GDP sums) is written in a
 new order, so its last bits may differ.
