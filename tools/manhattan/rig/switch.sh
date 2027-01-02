@@ -8,6 +8,7 @@ T=/models-sas/test-builds
 md5_19=$(md5sum $P19/strata.json | cut -d' ' -f1); echo "old profile md5 $md5_19"
 LOG19=$(python3 -c "import json;print(json.load(open('$P19/strata.json'))['log'])")
 for i in $(seq 1 40); do age=$(( $(date +%s) - $(stat -c %Y "$LOG19") )); [ "$age" -ge 120 ] && break; echo "live active ${age}s ago; waiting"; sleep 30; done
+[ "$age" -ge 120 ] || { echo "live still in use after 20 min; nothing switched"; exit 3; }
 [ -f "$P20/strata.json" ] || { echo "missing $P20/strata.json (write it with mkprof.py first)"; exit 2; }
 echo "new profile md5 $(md5sum $P20/strata.json | cut -d' ' -f1)"
 rollback() { echo "ROLLBACK: $1"; ln -sfn $P19/strata.json $ACT; systemctl restart strata-nemochonk;
@@ -20,8 +21,8 @@ for i in $(seq 1 80); do c=$(curl -s -o /dev/null -w %{http_code} localhost:8091
 echo "health $c after $(( $(date +%s) - t0 )) s, pid $(systemctl show -p MainPID --value strata-nemochonk) $(date +%T)"
 [ "$c" = 200 ] || rollback "health"
 LOG20=$(python3 -c "import json;print(json.load(open('$P20/strata.json'))['log'])")
-grep -E "Total VRAM experts|MTP draft head|conversation cache ON|column copies" "$LOG20" | tail -9
-grep "Total VRAM experts" "$LOG20" | tail -1 | grep -q "100.0%" || rollback "experts not 100 % in VRAM"
+grep -aE "Total VRAM experts|of the experts resident|MTP draft head|conversation cache ON|column copies" "$LOG20" | tail -9
+grep -aE "Total VRAM experts|of the experts resident" "$LOG20" | tail -1 | grep -qE '(^|[^0-9.])100(\.0)?%' || rollback "experts not 100 % in VRAM"
 echo "errors: $(grep -ciE 'error|out of memory|traceback' "$LOG20")"
 cd "$GATE"
 python3 bench/load01_smoke.py text --base-url http://127.0.0.1:8091 --out $T/switch_text.json > $T/switch_text.out 2>&1; echo "text rc=$? $(tail -1 $T/switch_text.out)"

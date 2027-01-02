@@ -20,7 +20,7 @@ fork. The changes added in this fork are:
 
 ## What is different from upstream
 
-The first release, **`v0.0.1`**, on branch **`master`** (the default branch) = upstream tag **`v0.2.41`** (`b931c306`) + one commit per change (latest release: **`v0.4.0`**, 2026-12-28):
+The first release, **`v0.0.1`**, on branch **`master`** (the default branch) = upstream tag **`v0.2.41`** (`b931c306`) + one commit per change (latest release: **`v0.5.0`**, 2027-01-02):
 
 | Commit subject | Area |
 |---|---|
