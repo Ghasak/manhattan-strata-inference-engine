@@ -6,6 +6,7 @@ tool and gets one entry here. Newest first.
 | Upstream | Merged | From | Commits | Conflicts | Merge commit |
 |---|---|---|---|---|---|
 <!-- rows -->
+| [v0.2.49](#v0249) | 2027-01-02 | v0.2.44 | 1176 | 4 | `2fa928232` |
 | [v0.2.44](#v0244) | 2026-12-28 | v0.2.41 | 138 | 7 | `36072f59c` |
 
 ## How to do a sync
@@ -28,6 +29,44 @@ Rules: **merge, never rebase** (a rebase would rewrite tagged releases). Merge t
 proof: also read upstream's changes in the files both sides changed. The tool's own test is `tools/manhattan/test_upstream_sync.sh`.
 
 <!-- entries -->
+
+## v0.2.49
+
+*2027-01-02 · from v0.2.44 (`464a7bde8`) to v0.2.49 (`3a78c82f1`) · 1176 commits · 4099 files changed, 931716 insertions(+), 147729 deletions(-) · merge `2fa928232`*
+
+**What it brings us** (4 x P100 + 2 x V100; Qwen3.8-Flash-Next on the main engine, NemoChonk / Mistral on the nc engine):
+
+| Change | For | On by default |
+|---|---|---|
+| Thinking text comes back only into its exact conversation: digest of all earlier turns, tools and caller (`40caa7f12`, `e7e5c9a9a`, #11459). Replaces our E-012 | both | yes |
+| Tool calls with a stray `}` or an unescaped quote in the arguments are repaired (`fcb33a708`, `b93b13d14`) | NemoChonk | yes |
+| Waiting requests are served in arrival order; only unread tokens count when a long read gives way (`bbb7eddf7`, `db02747cb`) | both | yes |
+| A quoted or literal `</think>` no longer ends the thinking early (`40caa7f12`, `48344a5b4`) | Flash-Next | yes |
+| Copy (lookup) drafts are probed again after 24 declined offers, and their acceptance starts fresh per request (`f9d15a26f`, `eabe265b5`, `d12889f91`) | Flash-Next | yes |
+| Refill after a lent prompt buffer no longer skips the slot whose first bytes were cleared (`71d0c1038`) | Flash-Next | yes |
+| **Changed default:** an end token inside the thinking is banned for a step (`think_eos_ban`, `48344a5b4`) | Flash-Next | yes; config `"think_eos_ban": false` |
+| **Changed default:** one retry after unreadable tool markup, now also here (`tool_markup_retry`, `40caa7f12`) | NemoChonk | yes; config `"tool_markup_retry": false` |
+| The GDP recurrence sums are written as explicit fused multiply-adds (`45ea81fe1`); last bits may differ | NemoChonk | yes, no switch |
+
+No speed-up for our two models is claimed. Most of the release is for other models (Qwen4, Hy4.1, DeepSeek, Glimmer, Inkling, Ling), other
+hardware, the desktop app and the separate `ncx` engine, which still takes one or two cards only. Upstream has nothing like our I-048 (learned stop
+rule) or I-052 (penalties inside the pipeline), so both stay.
+
+**Conflicts:**
+
+| File | How it was resolved |
+|---|---|
+| `README.md` | ours; upstream's page is in `README.upstream.md` |
+| `engine/src/program/generate.cpp` | our per-window verifier (I-053) kept; upstream's compiled-engine binding added to it |
+| `terminal/serve/server.py` | upstream's thinking restore (#11459); our E-012 patch is removed, it fixed the same fault |
+| `terminal/serve/test_restore_reasoning.py` | the tests of both sides; ours now checks upstream's code |
+
+**Our lines that changed:** 33
+
+**Tests:** front end, on a workstation: `test_server`, `test_restore_reasoning`, `test_reasoning_isolation` and every `test_nemochonk*` module, 801 tests,
+no failure, 17 skipped. On the cards: see the release notes.
+
+**Released in:** [v0.5.0](RELEASES.md#v050)
 
 ## v0.2.44
 
